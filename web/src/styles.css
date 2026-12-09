@@ -74,8 +74,9 @@ body {
   line-height: 1.2;
 }
 
-.brand strong {
+.brand h1 {
   font-size: 1.15rem;
+  margin: 0;
 }
 
 .app-header nav {

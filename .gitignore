@@ -2,6 +2,9 @@
 /target
 /web/node_modules
 /web/dist
+/web/test-results
+/web/playwright-report
+/web/tests/e2e/.data
 /pilot.env
 /config/principals.json
 /pilot-data/feedback.jsonl
@@ -9,3 +12,4 @@
 /extensions/vscode/out
 __pycache__/
 *.pyc
+/dist

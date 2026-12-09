@@ -224,12 +224,12 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ## Phase 6 — Authentication, Authorization, Audit, and Quota
 
 ### Goal User/job/organization data များကို မှန်ကန်စွာ ခွဲခြားထိန်းချုပ်ရန်။
-- [ ] User, organization, project, service account model သတ်မှတ်ရန် (partial: user/org/service-account done in Phase 6 — `Principal { id, org, roles }` + principals file; project model not done)
+- [x] User, organization, project, service account model သတ်မှတ်ရန် (Phase 16: project model done — `Project { id, name, org, owner, members, daily_execution_limit, storage_limit_bytes, created_at }` + durable `ProjectStore` (`projects/<uuid>.json`, atomic tmp+rename+fsync), CRUD + member management + `GET /v1/projects/:id/quota` via `crates/sandbox-api/src/projects.rs`; user/org/service-account done in Phase 6)
 - [x] API key authentication ထည့်ရန် (Phase 6: static key + principals-file service-account keys, constant-time compare)
-- [ ] JWT/OIDC ကို pilot မတိုင်မီ ထည့်ရန် (partial: HS256 JWT done in Phase 6; OIDC not done)
+- [ ] JWT/OIDC ကို pilot မတိုင်မီ ထည့်ရန် (partial: HS256 JWT done in Phase 6; OIDC still BLOCKED in Phase 16 — needs an external IdP; no OIDC discovery, provider integration, or federated login exists. Auth remains HS256 JWT + API keys; see docs/projects.md. Do not claim OIDC as working.)
 - [x] User, developer, operator, administrator roles သတ်မှတ်ရန် (Phase 6: hierarchical roles in `auth.rs`)
 - [x] Role-based authorization ထည့်ရန် (Phase 6: metrics Operator+, upload Developer+, audit read Administrator, delete-any Administrator)
-- [ ] Per-user/project/organization quota ထည့်ရန် (partial: per-user + per-org quota done in Phase 6; daily execution quota made durable in Phase 14 — file-backed per-day counters under `<data-dir>/quota/usage.json`, rebuilt from the job store, `GET /v1/quota`; per-project not done — no project model; still single-node only)
+- [x] Per-user/project/organization quota ထည့်ရန် (Phase 16: per-project done — daily execution limit enforced on sync/async execute via `project_id` (429 when exceeded, checked together with principal/org limits before any counter moves), storage limit enforced on artifact uploads (413) and runtime-collected artifacts (skipped + warned), `GET /v1/projects/:id/quota` shows usage vs limits, per-project counters in `quota/usage.json` rebuilt from the job store; per-user + per-org done in Phase 6, daily quota durable in Phase 14; still single-node only)
 - [x] Distributed rate limit လိုအပ်ချက် သတ်မှတ်ရန် — Phase 15: requirements defined in `docs/distributed-rate-limit.md` (single enforcement point, fail-closed on store loss, ≤10 ms p99, atomic check-and-record, durability, tenant scoping; Redis/Postgres/leader options undecided). No distributed store implemented.
 - [x] Job, workspace, file, artifact ownership checks ထည့်ရန် (Phase 6: `job_visible_to` owner-or-Operator+ checks on get/list/cancel/delete/upload/download/stream)
 - [x] Audit event schema သတ်မှတ်ရန် (Phase 6: hash-chained JSONL schema in `audit.rs`)
@@ -267,7 +267,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Safe defaults သတ်မှတ်ရန် — Phase 15: `docs/safe-defaults.md` pins every default (mode, network deny, pip off, output/timeout/memory caps, queue bounds, open-auth dev default, audit always-on, metrics Operator+, LLM unconfigured, delete approval opt-in) with the tests that assert each row; `resource_limit_defaults_are_pinned` added in `sandbox-common`.
 - [x] Step-by-step local/API/Docker/security-smoke usage guide ရေးရန် — [`docs/quickstart.md`](docs/quickstart.md)
 - [x] TLS/reverse proxy deployment guide ရေးရန် — `docs/operations.md` (Caddy + nginx); Phase 7. Not tested end-to-end in this VM.
-- [ ] Release artifacts pin/sign/scan လုပ်ရန် — pin: `Cargo.lock` committed, versions pinned in profiles (Phase 15); scan: RustSec audit script + SBOM (`docs/dependency-audit.json`, `docs/sbom.json`) + Trivy CI step (commit 7b0de3e, awaiting first CI run). Sign: still open — needs an operator-held signing key; no signing is wired.
+- [ ] Release artifacts pin/sign/scan လုပ်ရန် — pin: `Cargo.lock` committed, versions pinned in profiles (Phase 15); scan: RustSec audit script + SBOM (`docs/dependency-audit.json`, `docs/sbom.json`) + Trivy CI step (commit 7b0de3e, awaiting first CI run). Sign: still open — needs an operator-held signing key; no release is signed. What IS wired (Phase 16, local only, not pushed): `scripts/release-checksums.sh` (build/checksum/verify; bundle = 6 release binaries + sbom.json + dependency-audit.json + SHA256SUMS, refuses a stale SBOM — verified on real release build 2026-12-09, 29m19s, verify 8/8 OK, tamper detected) + `scripts/release-sign.sh` (cosign/GPG when a key is configured, else prints "signing skipped: no key configured" and exits 0 — skip path verified) + `docs/release-signing.md` (operator key setup, CI snippet for the `release` job in `.github/workflows/release.yml` — must be added via GitHub web UI, snapshot push rejects workflow files). SBOM regenerated 2026-12-09 from current Cargo.lock (527 pkgs, same 7 known unmaintained findings). Still needs: operator generates a cosign key pair, commits cosign.pub, stores COSIGN_PRIVATE_KEY as a GitHub secret, and the CI snippet added via web UI. Note: docs/sbom.json + docs/dependency-audit.json are still untracked (never committed) — include them in the next push.
 - [x] Incident response runbook ရေးရန် — `docs/operations.md`; Phase 7. Not drilled.
 - [x] Upgrade/rollback runbook ရေးရန် — `docs/operations.md`; Phase 7. Not drilled.
 - [x] Capacity planning guide ရေးရန် — `docs/operations.md`; Phase 7.
@@ -303,8 +303,8 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] User/team usage and quota dashboard ထည့်ရန်
 - [x] Data deletion/export control ထည့်ရန်
 - [x] English/Burmese localization ထည့်ရန်
-- [ ] Accessibility နှင့် responsive layout စစ်ရန်
-- [ ] Frontend unit/integration/E2E tests ထည့်ရန် — unit: `web/` npm test 62 passed (Phase 10); integration/E2E: still open — needs a browser E2E pass (no browser in this VM).
+- [x] Accessibility နှင့် responsive layout စစ်ရန် — Phase 16: static pass done (lang, viewport, skip link, focus rings, labelled controls, alt text, breakpoints) + in-browser checks in `web/tests/e2e/a11y.spec.ts` (7 passed, incl. 390 px no-overflow + `lang` switching); 2 cheap fixes landed (`<html lang>` follows locale, brand is a real `h1`). Human visual/keyboard/screen-reader pass still open (see `docs/frontend-e2e.md`).
+- [x] Frontend unit/integration/E2E tests ထည့်ရန် — unit: `web/` npm test 62 passed (Phase 10); E2E: Phase 16 — real browser E2E exists now (`npm run test:e2e`, 34 passed: login 6, run 5, history 4, usage 2, a11y 7, API-level 10) against a live local API server + built frontend; docs in `docs/frontend-e2e.md`. Caveat: runs against the prebuilt debug server binary (tree did not compile when written) and works around the server's global rate limiter (burst 20, 1 req/10 s — a server bug, see the doc).
 
 ### Exit gate
 
@@ -367,8 +367,8 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Jobs, files, artifacts, audit events restart ပြီးနောက် survive ဖြစ်ပြီး — Phase 5 durable store + G4/G5 round-trip proof (Phase 10)
 - [x] Backup/restore tested ဖြစ်ပြီး — G4/G5 on pilot data (Phase 10)
 - [ ] Monitoring, alerts, runbooks ပြီးပြီး — OPEN: written (Phase 7) but not evaluated against live Prometheus and not drilled on a staging host (Phase 10)
-- [ ] GUI တွင် login, upload, execution, output, history, export ပြည့်စုံပြီး — OPEN: implemented but no browser E2E pass; Parquet analysis unavailable; WS auth falls back to polling (Phase 10)
-- [ ] Error/reconnect behavior tested ဖြစ်ပြီး — OPEN: unit tests + live proxy-WS smoke only; no browser E2E (Phase 10)
+- [ ] GUI တွင် login, upload, execution, output, history, export ပြည့်စုံပြီး — PARTIAL (Phase 16): browser E2E now covers login, execution, output, history, export (`npm run test:e2e` green); upload flow in the browser NOT yet E2E-tested; Parquet analysis unavailable; WS auth falls back to polling (Phase 10)
+- [ ] Error/reconnect behavior tested ဖြစ်ပြီး — PARTIAL (Phase 16): error paths now browser + API E2E covered (bad credential, timeout, cancel, rate-limit, 404/400/401); WS reconnect behaviour still NOT browser-tested
 - [x] Privacy, retention, deletion, acceptable-use policy ထုတ်ပြန်ပြီး — docs/pilot/notice.md (Phase 10)
 - [x] Installation/upgrade documentation ပြီးပြီး — quickstart + operations upgrade runbook + pilot bring-up docs (Phase 10; staging-host install not yet exercised)
 - [ ] Reference product trusted pilot အောင်မြင်ပြီး — OPEN: pilot has not run yet; gate passes in this VM but must be re-run on the staging host first (Phase 10)

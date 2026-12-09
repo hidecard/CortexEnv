@@ -21,7 +21,11 @@
 //! or unreadable. Organization counts cannot be rebuilt from jobs:
 //! `JobRecord` stores the owner but not the org, so a lost counter file
 //! restarts org counts at zero while principal counts recover. That is
-//! documented, not hidden.
+//! documented, not hidden. Project counts (Phase 16) *are* rebuilt:
+//! `JobRecord` stores the project id when a job ran under a project,
+//! so a lost counter file recovers today's per-project counts for async
+//! jobs (sync executions under a project live in the counter file
+//! alone, like sync principal counts).
 //!
 //! **Single-node only.** The file is written by one process; two
 //! servers sharing a data directory would each enforce their own
@@ -44,13 +48,18 @@ pub const QUOTA_SCHEMA_VERSION: u32 = 1;
 /// Days of usage history kept in the counter file (today + yesterday).
 const QUOTA_KEEP_DAYS: usize = 2;
 
-/// Per-day submission counts, keyed by principal id / org name.
+/// Per-day submission counts, keyed by principal id / org name /
+/// project id.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DayUsage {
     #[serde(default)]
     principals: HashMap<String, u64>,
     #[serde(default)]
     orgs: HashMap<String, u64>,
+    /// Executions submitted under a project id (Phase 16). Keyed by
+    /// the project's UUID string.
+    #[serde(default)]
+    projects: HashMap<String, u64>,
 }
 
 /// On-disk counter file.
@@ -218,10 +227,13 @@ impl DurableQuota {
     /// Rebuild today's principal counts from the durable job store.
     /// Async jobs only — sync executions never create a job record, so
     /// their counts live in the counter file alone. Org counts are not
-    /// rebuilt (jobs do not store the org).
+    /// rebuilt (jobs do not store the org). Project counts *are*
+    /// rebuilt: `JobRecord` stores the project id when a job ran under
+    /// a project (Phase 16).
     pub fn rebuild_from_jobs(&self, jobs: &JobStore) {
         let today = Self::today();
         let mut counts: HashMap<String, u64> = HashMap::new();
+        let mut project_counts: HashMap<String, u64> = HashMap::new();
         let mut cursor: Option<String> = None;
         loop {
             let (page, next) = jobs.list(None, 100, cursor.as_deref());
@@ -229,6 +241,9 @@ impl DurableQuota {
                 if record.created_at.format("%Y-%m-%d").to_string() == today {
                     if let Some(owner) = &record.owner {
                         *counts.entry(owner.clone()).or_insert(0) += 1;
+                    }
+                    if let Some(project_id) = record.project_id {
+                        *project_counts.entry(project_id.to_string()).or_insert(0) += 1;
                     }
                 }
             }
@@ -243,6 +258,7 @@ impl DurableQuota {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let day = state.days.entry(today).or_default();
         day.principals = counts;
+        day.projects = project_counts;
     }
 
     /// Today's counts for a principal and (when given) its org.
@@ -263,6 +279,20 @@ impl DurableQuota {
             None => 0,
         };
         (principal_count, org_count)
+    }
+
+    /// Today's execution count for one project id (0 when none).
+    pub fn project_count_today(&self, project_id: &str) -> u64 {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .days
+            .get(&Self::today())
+            .and_then(|day| day.projects.get(project_id))
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Check both daily limits (`0` = unlimited) without recording.
@@ -322,6 +352,22 @@ impl DurableQuota {
         principal_limit: u64,
         org_limit: u64,
     ) -> Result<(), QuotaExceeded> {
+        self.check_and_record_with_project(principal, org, principal_limit, org_limit, None)
+    }
+
+    /// Like [`check_and_record`], plus an optional per-project daily
+    /// limit (Phase 16): `project` is `(project_id, daily_limit)`.
+    /// All three limits are checked before any counter is incremented,
+    /// so a project-limit rejection does not consume principal/org
+    /// quota, and vice versa.
+    pub fn check_and_record_with_project(
+        &self,
+        principal: &str,
+        org: Option<&str>,
+        principal_limit: u64,
+        org_limit: u64,
+        project: Option<(&str, u64)>,
+    ) -> Result<(), QuotaExceeded> {
         {
             let mut state = self
                 .state
@@ -335,6 +381,9 @@ impl DurableQuota {
                 .unwrap_or(0);
             let org_count = org
                 .and_then(|org| day.and_then(|day| day.orgs.get(org)).copied())
+                .unwrap_or(0);
+            let project_count = project
+                .and_then(|(id, _)| day.and_then(|day| day.projects.get(id)).copied())
                 .unwrap_or(0);
             if principal_limit > 0 && principal_count >= principal_limit {
                 return Err(QuotaExceeded {
@@ -352,10 +401,22 @@ impl DurableQuota {
                     });
                 }
             }
+            if let Some((project_id, project_limit)) = project {
+                if project_limit > 0 && project_count >= project_limit {
+                    return Err(QuotaExceeded {
+                        message: format!(
+                            "daily execution quota exceeded for project `{project_id}` ({project_count}/{project_limit} today)"
+                        ),
+                    });
+                }
+            }
             let day = state.days.entry(today).or_default();
             *day.principals.entry(principal.to_string()).or_insert(0) += 1;
             if let Some(org) = org {
                 *day.orgs.entry(org.to_string()).or_insert(0) += 1;
+            }
+            if let Some((project_id, _)) = project {
+                *day.projects.entry(project_id.to_string()).or_insert(0) += 1;
             }
         }
         self.persist().map_err(|_| QuotaExceeded {
@@ -473,6 +534,7 @@ mod tests {
                 DayUsage {
                     principals: HashMap::from([("old".to_string(), 9)]),
                     orgs: HashMap::new(),
+                    projects: HashMap::new(),
                 },
             );
         }
@@ -500,6 +562,57 @@ mod tests {
         fs::write(dir.join("quota").join("usage.json"), "{not json").unwrap();
         let quota = DurableQuota::open(&dir, &jobs).unwrap();
         assert_eq!(quota.counts_today("alice", None), (1, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_daily_limit_is_enforced_without_consuming_other_quotas() {
+        let quota = DurableQuota::new_memory();
+        // Limit 1 for the project: first admission passes and counts
+        // against all three buckets.
+        assert!(quota
+            .check_and_record_with_project("alice", Some("org-1"), 10, 10, Some(("proj-1", 1)))
+            .is_ok());
+        assert_eq!(quota.project_count_today("proj-1"), 1);
+        assert_eq!(quota.counts_today("alice", Some("org-1")), (1, 1));
+        // Second admission under the same project is rejected, and the
+        // rejection consumed no principal/org quota.
+        let error = quota
+            .check_and_record_with_project("alice", Some("org-1"), 10, 10, Some(("proj-1", 1)))
+            .expect_err("second admission must exceed the project limit of 1");
+        assert!(error.message.contains("proj-1"));
+        assert_eq!(quota.counts_today("alice", Some("org-1")), (1, 1));
+        // Another project is unaffected; unlimited (0) admits freely.
+        assert!(quota
+            .check_and_record_with_project("alice", Some("org-1"), 10, 10, Some(("proj-2", 1)))
+            .is_ok());
+        assert!(quota
+            .check_and_record_with_project("alice", Some("org-1"), 10, 10, Some(("proj-1", 0)))
+            .is_ok());
+        assert_eq!(quota.project_count_today("proj-1"), 2);
+    }
+
+    #[test]
+    fn project_counts_rebuild_from_jobs_and_survive_reopen() {
+        let dir = test_dir("project-rebuild");
+        let jobs = JobStore::open(&dir, 1000).unwrap();
+        let mut job = job_for("alice");
+        job.project_id = Some(Uuid::new_v4());
+        let project_id = job.project_id.unwrap();
+        jobs.insert_queued(job).unwrap();
+        jobs.insert_queued(job_for("bob")).unwrap();
+        // No counter file yet: open rebuilds principal AND project counts.
+        let quota = DurableQuota::open(&dir, &jobs).unwrap();
+        assert_eq!(quota.project_count_today(&project_id.to_string()), 1);
+        assert_eq!(quota.counts_today("alice", None), (1, 0));
+        // A sync-style record under the project persists across reopen.
+        quota
+            .check_and_record_with_project("carol", None, 0, 0, Some((&project_id.to_string(), 10)))
+            .unwrap();
+        drop(quota);
+        let jobs = JobStore::open(&dir, 1000).unwrap();
+        let quota = DurableQuota::open(&dir, &jobs).unwrap();
+        assert_eq!(quota.project_count_today(&project_id.to_string()), 2);
         let _ = fs::remove_dir_all(&dir);
     }
 

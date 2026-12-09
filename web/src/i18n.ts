@@ -447,11 +447,20 @@ export class I18n {
 
   constructor(locale: Locale) {
     this.locale = locale;
+    this.applyDocumentLang();
   }
 
   setLocale(locale: Locale): void {
     this.locale = locale;
     saveLocale(locale);
+    this.applyDocumentLang();
+  }
+
+  /** Keep <html lang> in sync so screen readers use the right voice. */
+  private applyDocumentLang(): void {
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = this.locale === "my" ? "my" : "en";
+    }
   }
 
   t(id: MessageId): string {

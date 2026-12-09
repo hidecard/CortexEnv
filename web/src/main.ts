@@ -94,7 +94,7 @@ function renderHeader(): void {
   header.innerHTML = "";
   const brand = document.createElement("div");
   brand.className = "brand";
-  const title = document.createElement("strong");
+  const title = document.createElement("h1");
   title.textContent = i18n.t("app.title");
   const tag = document.createElement("span");
   tag.className = "muted";

@@ -57,6 +57,10 @@ pub struct JobRecord {
     /// Owning principal (`jwt:<sub>` or `api-key`), if authenticated.
     #[serde(default)]
     pub owner: Option<String>,
+    /// Project the job ran under, if any (Phase 16). Used to rebuild
+    /// per-project daily counts and to attribute artifact storage.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
     /// Lifecycle state.
     pub state: JobState,
     /// Original execution request (needed for retry and re-queue).
@@ -110,6 +114,7 @@ impl JobRecord {
         Self {
             id,
             owner,
+            project_id: None,
             state: JobState::Queued,
             request,
             result: None,
@@ -216,6 +221,10 @@ pub struct ArtifactMeta {
     /// Job that produced the artifact, if any.
     #[serde(default)]
     pub job_id: Option<Uuid>,
+    /// Project the artifact is attributed to, if the producing job ran
+    /// under a project (Phase 16). Sums to the project's storage usage.
+    #[serde(default)]
+    pub project_id: Option<Uuid>,
     /// Creation time.
     pub created_at: DateTime<Utc>,
     /// Expiry time (retention sweep deletes at or after this).
@@ -634,6 +643,7 @@ impl JobStore {
         media_type: &str,
         owner: Option<String>,
         job_id: Option<Uuid>,
+        project_id: Option<Uuid>,
         ttl_days: u64,
     ) -> Result<ArtifactMeta, StoreError> {
         if bytes.len() as u64 > MAX_ARTIFACT_BYTES {
@@ -649,6 +659,7 @@ impl JobStore {
             media_type: media_type.to_string(),
             owner,
             job_id,
+            project_id,
             created_at: now,
             expires_at: now + chrono::Duration::days(ttl_days as i64),
         };
@@ -711,6 +722,37 @@ impl JobStore {
         if let Some(path) = self.artifact_meta_path(sha256) {
             let _ = fs::remove_file(path);
         }
+    }
+
+    /// Total artifact bytes attributed to one project (Phase 16).
+    /// Sums `ArtifactMeta.size_bytes` where `project_id` matches, in
+    /// both in-memory and file-backed modes. Used for the project's
+    /// storage usage in `GET /v1/projects/:id/quota` and for the
+    /// storage-limit gate on uploads.
+    pub fn artifact_bytes_for_project(&self, project_id: &Uuid) -> u64 {
+        let mut total: u64 = 0;
+        for entry in self.memory_artifacts.iter() {
+            if entry.value().0.project_id == Some(*project_id) {
+                total += entry.value().0.size_bytes;
+            }
+        }
+        if let Some(dir) = self.dir.as_ref().map(|dir| dir.join("artifacts")) {
+            if let Ok(entries) = fs::read_dir(&dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().is_some_and(|ext| ext == "json") {
+                        if let Ok(text) = fs::read_to_string(&path) {
+                            if let Ok(meta) = serde_json::from_str::<ArtifactMeta>(&text) {
+                                if meta.project_id == Some(*project_id) {
+                                    total += meta.size_bytes;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        total
     }
 
     /// Delete terminal jobs older than `retention_days` and artifacts past
@@ -1121,7 +1163,7 @@ mod tests {
         let dir = temp_data_dir();
         let store = JobStore::open(&dir, 10).unwrap();
         let meta = store
-            .store_artifact(b"hello", "text/plain", Some("alice".into()), None, 30)
+            .store_artifact(b"hello", "text/plain", Some("alice".into()), None, None, 30)
             .unwrap();
         assert_eq!(meta.size_bytes, 5);
         let (got_meta, bytes) = store.get_artifact(&meta.sha256, Some("alice")).unwrap();
@@ -1130,6 +1172,50 @@ mod tests {
         assert!(store.get_artifact(&meta.sha256, Some("bob")).is_none());
         store.delete_artifact(&meta.sha256);
         assert!(store.get_artifact(&meta.sha256, None).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn project_id_on_jobs_and_artifact_storage_accounting() {
+        let dir = temp_data_dir();
+        let store = JobStore::open(&dir, 10).unwrap();
+        let project_id = Uuid::new_v4();
+        let mut rec = record("print('project')");
+        rec.project_id = Some(project_id);
+        store.insert_queued(rec).unwrap();
+        let meta = store
+            .store_artifact(
+                b"12345",
+                "text/plain",
+                Some("alice".into()),
+                None,
+                Some(project_id),
+                30,
+            )
+            .unwrap();
+        assert_eq!(meta.project_id, Some(project_id));
+        store
+            .store_artifact(
+                b"12",
+                "text/plain",
+                Some("alice".into()),
+                None,
+                Some(project_id),
+                30,
+            )
+            .unwrap();
+        store
+            .store_artifact(b"1234567", "text/plain", Some("bob".into()), None, None, 30)
+            .unwrap();
+        assert_eq!(store.artifact_bytes_for_project(&project_id), 7);
+        assert_eq!(store.artifact_bytes_for_project(&Uuid::new_v4()), 0);
+        // The job record keeps its project id across reopen.
+        drop(store);
+        let store = JobStore::open(&dir, 10).unwrap();
+        let (page, _) = store.list(None, 10, None);
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].project_id, Some(project_id));
+        assert_eq!(store.artifact_bytes_for_project(&project_id), 7);
         let _ = fs::remove_dir_all(&dir);
     }
 

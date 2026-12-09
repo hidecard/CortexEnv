@@ -6,6 +6,9 @@ info:
     Versioned private-node execution API for CortexEnv v0.1 Private Analyst.
     Restricted, production, and hostile-code modes remain unavailable until
     the dedicated Linux child supervisor and security evidence are complete.
+    Authentication is HS256 JWT or API keys (Phase 6). OIDC federation is
+    NOT implemented: there is no external identity provider integration
+    and no federated login flow.
 servers:
   - url: http://127.0.0.1:8080
 security:
@@ -96,6 +99,123 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/QuotaStatus' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/projects:
+    post:
+      operationId: createProject
+      summary: Create a project (Phase 16; Operator+ when auth is configured)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateProjectRequest' }
+      responses:
+        '201':
+          description: Created project.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Project creation requires the operator role. }
+    get:
+      operationId: listProjects
+      summary: List projects visible to the caller (Phase 16)
+      responses:
+        '200':
+          description: Visible projects, newest first.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/Project' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/projects/{id}:
+    get:
+      operationId: getProject
+      summary: Read one project (Phase 16)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Project.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteProject
+      summary: Delete a project (Phase 16; owner or Operator+)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/projects/{id}/members:
+    post:
+      operationId: addProjectMember
+      summary: Add a member or change a member's role (Phase 16; owner or Operator+)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AddProjectMemberRequest' }
+      responses:
+        '200':
+          description: Updated project.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/projects/{id}/members/{principal}:
+    delete:
+      operationId: removeProjectMember
+      summary: Remove a member (Phase 16; owner or Operator+)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: principal
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '204': { description: Removed. }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/projects/{id}/quota:
+    get:
+      operationId: getProjectQuota
+      summary: Read a project's usage vs limits for today (Phase 16)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Today's counts; limits are 0 when unlimited.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProjectQuotaStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/agent/sessions:
     post:
       operationId: createAgentSession
@@ -238,6 +358,55 @@ components:
       description: No execution slot is available.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
   schemas:
+    Project:
+      type: object
+      description: Org-scoped group of principals with its own quota (Phase 16).
+      required: [id, name, owner, members, daily_execution_limit, storage_limit_bytes, created_at]
+      properties:
+        id: { type: string, format: uuid }
+        name: { type: string, minLength: 1, maxLength: 256 }
+        org: { type: [string, 'null'] }
+        owner: { type: string, description: 'Principal id that created the project; manages members and may delete it.' }
+        members:
+          type: array
+          items: { $ref: '#/components/schemas/ProjectMember' }
+        daily_execution_limit: { type: integer, minimum: 0, description: 'Daily execution limit; 0 means unlimited. Default 100.' }
+        storage_limit_bytes: { type: integer, minimum: 0, description: 'Storage limit in bytes; 0 means unlimited. Default 1073741824 (1 GiB).' }
+        created_at: { type: string, format: date-time }
+    ProjectMember:
+      type: object
+      description: One project member (Phase 16). The role is descriptive; membership itself grants execution under the project.
+      required: [principal, role]
+      properties:
+        principal: { type: string }
+        role: { type: string, enum: [user, developer, operator, administrator] }
+    CreateProjectRequest:
+      type: object
+      description: Create a project (Phase 16). Quota fields default to the configured project defaults when omitted.
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 256 }
+        org: { type: string }
+        daily_execution_limit: { type: integer, minimum: 0 }
+        storage_limit_bytes: { type: integer, minimum: 0 }
+    AddProjectMemberRequest:
+      type: object
+      description: Add a member or change a member's role (Phase 16).
+      required: [principal, role]
+      properties:
+        principal: { type: string }
+        role: { type: string, enum: [user, developer, operator, administrator] }
+    ProjectQuotaStatus:
+      type: object
+      description: A project's usage vs limits for today (Phase 16).
+      required: [project_id, project, executions_today, daily_execution_limit, storage_bytes_used, storage_limit_bytes]
+      properties:
+        project_id: { type: string, format: uuid }
+        project: { type: string }
+        executions_today: { type: integer, minimum: 0 }
+        daily_execution_limit: { type: integer, minimum: 0, description: '0 means unlimited.' }
+        storage_bytes_used: { type: integer, minimum: 0 }
+        storage_limit_bytes: { type: integer, minimum: 0, description: '0 means unlimited.' }
     QuotaStatus:
       type: object
       description: Today's durable execution usage for the caller (Phase 14).
@@ -321,6 +490,15 @@ components:
         code: { type: string, minLength: 1, maxLength: 16777216 }
         resources: { $ref: '#/components/schemas/ResourceLimits' }
         network: { type: string, enum: [deny, loopback, allowlist] }
+        project_id:
+          type: string
+          format: uuid
+          description: >
+            Run under a project (Phase 16). The caller must be the project
+            owner, a member, or Operator+; the execution counts against the
+            project's daily execution limit (429 when exceeded). Unknown or
+            invisible project: 404. Accepted on both the legacy and v1
+            contract shapes.
         artifacts:
           type: array
           items: { $ref: '#/components/schemas/ArtifactRequest' }

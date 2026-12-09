@@ -47,6 +47,14 @@ pub mod kinds {
     pub const APPROVAL_BLOCKED: &str = "approval.blocked";
     /// An agent session run completed over HTTP (Phase 15).
     pub const AGENT_SESSION_RUN: &str = "agent.session.run";
+    /// A project was created (Phase 16).
+    pub const PROJECT_CREATED: &str = "project.created";
+    /// A project was deleted (Phase 16).
+    pub const PROJECT_DELETED: &str = "project.deleted";
+    /// A project member was added or had their role changed (Phase 16).
+    pub const PROJECT_MEMBER_ADDED: &str = "project.member_added";
+    /// A project member was removed (Phase 16).
+    pub const PROJECT_MEMBER_REMOVED: &str = "project.member_removed";
 }
 
 /// One audit event.

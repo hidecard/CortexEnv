@@ -14,6 +14,8 @@ pub mod durable;
 pub mod observability;
 /// OpenTelemetry OTLP trace/metric export (Phase 14).
 pub mod otel;
+/// Project model and durable project store (Phase 16).
+pub mod projects;
 /// Durable daily execution-usage accounting (Phase 14).
 pub mod quota;
 /// Secret redaction for server logs, audit details, and errors (Phase 6).
@@ -57,6 +59,7 @@ use crate::durable::{
     backup_data_dir, restore_data_dir, JobRecord, JobStore, StoreError, DEFAULT_ARTIFACT_TTL_DAYS,
     DEFAULT_JOB_RETENTION_DAYS, SCHEMA_VERSION,
 };
+use crate::projects::{Project, ProjectStore, MAX_PROJECT_NAME_LEN};
 use crate::quota::{configured_daily_limit, DurableQuota};
 use sandbox_agent::sessions::{SessionRunError, SessionRunner};
 use sandbox_common::sessions::{AgentSession, FileSessionStore, MemorySessionStore, SessionStore};
@@ -130,6 +133,8 @@ pub struct AppState {
     pub daily_principal_limit: u64,
     /// Daily execution limit per organization (0 = unlimited).
     pub daily_org_limit: u64,
+    /// Durable (or in-memory) project store (Phase 16).
+    pub projects: Arc<ProjectStore>,
     /// Stateful agent sessions (Phase 14): durable conversation + tool
     /// state. File-backed when a data directory is configured.
     pub sessions: Arc<dyn SessionStore>,
@@ -208,6 +213,57 @@ impl AppState {
         self.quota_usage
             .check_and_record(id, org, self.daily_principal_limit, self.daily_org_limit)
             .map_err(|error| (StatusCode::TOO_MANY_REQUESTS, error.message))
+    }
+
+    /// Enforce the durable daily quota for one submission under a
+    /// project (Phase 16). The principal/org limits and the project's
+    /// own daily limit are checked together before any counter moves,
+    /// so a rejection on one scope consumes no quota on the others.
+    /// A replayed idempotent request must call this only after the
+    /// idempotency lookup, so replays do not consume quota.
+    pub fn check_daily_quota_for_project(
+        &self,
+        principal: Option<&Principal>,
+        project: &Project,
+    ) -> Result<(), (StatusCode, String)> {
+        let (id, org) = match principal {
+            Some(principal) => (principal.id.as_str(), principal.org.as_deref()),
+            None => ("anonymous", None),
+        };
+        self.quota_usage
+            .check_and_record_with_project(
+                id,
+                org,
+                self.daily_principal_limit,
+                self.daily_org_limit,
+                Some((&project.id.to_string(), project.daily_execution_limit)),
+            )
+            .map_err(|error| (StatusCode::TOO_MANY_REQUESTS, error.message))
+    }
+
+    /// Artifact storage bytes currently attributed to a project
+    /// (Phase 16). Used for the storage-limit gate and the quota
+    /// endpoint.
+    pub fn project_storage_usage_bytes(&self, project_id: &Uuid) -> u64 {
+        self.jobs.artifact_bytes_for_project(project_id)
+    }
+
+    /// Whether storing `extra_bytes` more under the project would stay
+    /// within its storage limit (`0` = unlimited). Returns an error
+    /// message when it would exceed the limit.
+    pub fn check_project_storage(&self, project: &Project, extra_bytes: u64) -> Result<(), String> {
+        if project.storage_limit_bytes == 0 {
+            return Ok(());
+        }
+        let used = self.project_storage_usage_bytes(&project.id);
+        let projected = used.saturating_add(extra_bytes);
+        if projected > project.storage_limit_bytes {
+            return Err(format!(
+                "project storage quota exceeded for project `{}` ({used}/{}) bytes used; storing {extra_bytes} more bytes would exceed the limit",
+                project.id, project.storage_limit_bytes
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -914,6 +970,19 @@ fn router_with_options(
     let daily_principal_limit =
         configured_daily_limit("CORTEXENV_DAILY_EXECUTION_LIMIT_PER_PRINCIPAL");
     let daily_org_limit = configured_daily_limit("CORTEXENV_DAILY_EXECUTION_LIMIT_PER_ORG");
+    // Project store (Phase 16): file-backed when a data directory is
+    // configured, in-memory otherwise. A failure here fails closed
+    // like the job store.
+    let projects = match &data_dir {
+        Some(dir) => match ProjectStore::open(dir) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                tracing::error!(%error, data_dir = %dir.display(), "project store failed to open; failing closed");
+                panic!("project store failed to open: {error}");
+            }
+        },
+        None => Arc::new(ProjectStore::new_memory()),
+    };
     // Stateful agent sessions (Phase 14): file-backed when a data
     // directory is configured, in-memory otherwise.
     let sessions: Arc<dyn SessionStore> = match &data_dir {
@@ -989,6 +1058,7 @@ fn router_with_options(
         quota_usage,
         daily_principal_limit,
         daily_org_limit,
+        projects,
         sessions,
         session_runner,
         principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
@@ -1049,6 +1119,14 @@ fn router_from_state(state: Arc<AppState>) -> (Router, Arc<AppState>) {
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/quota", get(get_quota))
+        .route("/v1/projects", post(create_project).get(list_projects))
+        .route("/v1/projects/:id", get(get_project).delete(delete_project))
+        .route("/v1/projects/:id/members", post(add_project_member))
+        .route(
+            "/v1/projects/:id/members/:principal",
+            delete(remove_project_member),
+        )
+        .route("/v1/projects/:id/quota", get(get_project_quota))
         .route("/v1/execute", post(execute))
         .route("/v1/execute/async", post(execute_async))
         .route("/v1/executions", get(list_executions))
@@ -1238,6 +1316,10 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
     }
     let request = record.request.clone();
     let owner = record.owner.clone();
+    // Phase 16: the job's project (if any) attributes its runtime
+    // artifacts and gates them against the project storage limit.
+    let project_id = record.project_id;
+    let project = project_id.and_then(|id| state.projects.get(&id));
     let staging = std::env::temp_dir().join(format!("cortexenv-staging-{id}"));
     let staging_cleanup = staging.clone();
     let runtime = Arc::clone(&state.runtime);
@@ -1253,11 +1335,23 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
         Ok(Ok(exec_result)) => {
             for entry in &exec_result.artifacts {
                 if let Ok(bytes) = std::fs::read(staging_cleanup.join(&entry.sha256)) {
+                    // Phase 16: a runtime-collected artifact that would
+                    // push the project past its storage limit is not
+                    // stored (the job itself still completes).
+                    if let Some(project) = &project {
+                        if let Err(reason) =
+                            state.check_project_storage(project, bytes.len() as u64)
+                        {
+                            tracing::warn!(job_id = %id, project_id = %project.id, %reason, "skipping artifact over the project storage limit");
+                            continue;
+                        }
+                    }
                     let _ = state.jobs.store_artifact(
                         &bytes,
                         &entry.media_type,
                         owner.clone(),
                         Some(id),
+                        project_id,
                         configured_artifact_ttl_days(),
                     );
                 }
@@ -1572,6 +1666,313 @@ async fn get_quota(
     }))
 }
 
+/// Load a project only when the caller may see it (Phase 16).
+/// Operators (and above) see every project; other principals see
+/// only projects they own or are members of. Anyone else gets `None`
+/// (the handler turns it into 404, not 403, so existence does not
+/// leak across tenants). In open mode (no auth configured) everything
+/// is visible.
+fn project_visible_to(
+    state: &AppState,
+    id: &Uuid,
+    principal: Option<&Principal>,
+) -> Option<Project> {
+    let project = state.projects.get(id)?;
+    let visible = match principal {
+        None => true,
+        Some(principal) => principal.has_role(Role::Operator) || project.is_member(&principal.id),
+    };
+    visible.then_some(project)
+}
+
+/// Extract an optional `project_id` from an execution request payload
+/// and resolve it to a project the caller may run under (Phase 16).
+/// A missing field means "no project" (`Ok(None)`); a malformed id
+/// is 400; an unknown project — or one the caller is not a member of
+/// and cannot see as Operator+ — is 404.
+fn resolve_execution_project(
+    state: &AppState,
+    payload: &Value,
+    principal: Option<&Principal>,
+) -> Result<Option<Project>, (StatusCode, String)> {
+    let Some(raw) = payload.get("project_id") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let id_text = raw.as_str().ok_or((
+        StatusCode::BAD_REQUEST,
+        "project_id must be a UUID string".to_string(),
+    ))?;
+    let id = Uuid::parse_str(id_text).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "project_id must be a UUID string".to_string(),
+        )
+    })?;
+    project_visible_to(state, &id, principal)
+        .map(Some)
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))
+}
+
+/// Create a project (Phase 16). Requires the Operator role when auth
+/// is configured; in open mode anyone may create one. The caller
+/// becomes the owner. Quota fields default to the configured
+/// project defaults (`CORTEXENV_DEFAULT_PROJECT_DAILY_EXECUTION_LIMIT`
+/// / `CORTEXENV_DEFAULT_PROJECT_STORAGE_LIMIT_BYTES`); `0` means
+/// unlimited for either limit.
+async fn create_project(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<Project>), (StatusCode, String)> {
+    if principal
+        .as_ref()
+        .is_some_and(|p| !p.has_role(Role::Operator))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "project creation requires the operator role".into(),
+        ));
+    }
+    let name = payload
+        .get("name")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "project name must not be empty".into(),
+        ));
+    }
+    if name.len() > MAX_PROJECT_NAME_LEN {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("project name exceeds {MAX_PROJECT_NAME_LEN} characters"),
+        ));
+    }
+    let org = payload
+        .get("org")
+        .and_then(|value| value.as_str())
+        .map(str::to_string);
+    let mut project = Project::new(
+        Uuid::new_v4(),
+        name,
+        org,
+        principal
+            .as_ref()
+            .map(|principal| principal.id.clone())
+            .unwrap_or_else(|| "anonymous".into()),
+    );
+    if let Some(limit) = payload.get("daily_execution_limit") {
+        project.daily_execution_limit = limit.as_u64().ok_or((
+            StatusCode::BAD_REQUEST,
+            "daily_execution_limit must be a non-negative integer".to_string(),
+        ))?;
+    }
+    if let Some(limit) = payload.get("storage_limit_bytes") {
+        project.storage_limit_bytes = limit.as_u64().ok_or((
+            StatusCode::BAD_REQUEST,
+            "storage_limit_bytes must be a non-negative integer".to_string(),
+        ))?;
+    }
+    state
+        .projects
+        .create(project.clone())
+        .map_err(store_error)?;
+    state.record_audit(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::PROJECT_CREATED,
+        None,
+        None,
+        Some(format!("project={} name={}", project.id, project.name)),
+    );
+    Ok((StatusCode::CREATED, Json(project)))
+}
+
+/// List projects visible to the caller (Phase 16). Operators list
+/// every project; other principals list only projects they own or are
+/// members of. In open mode everything is listed.
+async fn list_projects(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Json<Vec<Project>> {
+    let scope = match principal.as_ref() {
+        Some(p) if p.has_role(Role::Operator) => None,
+        Some(p) => Some(p.id.as_str()),
+        None => None,
+    };
+    Json(state.projects.list(scope))
+}
+
+/// Get one project (Phase 16). A principal that may not see it gets
+/// 404, not 403.
+async fn get_project(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<Project>, (StatusCode, String)> {
+    project_visible_to(&state, &id, principal.as_ref())
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))
+}
+
+/// Delete a project (Phase 16). The project owner or an Operator+
+/// principal may delete it; anyone else gets 404. Jobs that ran under
+/// the project keep their `project_id`, but later executions under the
+/// id are rejected because the lookup fails.
+async fn delete_project(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let project = project_visible_to(&state, &id, principal.as_ref())
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let allowed = match principal.as_ref() {
+        None => true,
+        Some(p) => p.has_role(Role::Operator) || project.owner == p.id,
+    };
+    if !allowed {
+        return Err((StatusCode::NOT_FOUND, "project not found".to_string()));
+    }
+    state.projects.delete(&id).map_err(store_error)?;
+    state.record_audit(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::PROJECT_DELETED,
+        None,
+        None,
+        Some(format!("project={id} name={}", project.name)),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Add a member to a project, or change an existing member's role
+/// (Phase 16). The project owner or an Operator+ principal may manage
+/// members; anyone else gets 404. The owner cannot be added as a
+/// member (400).
+async fn add_project_member(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Project>, (StatusCode, String)> {
+    let mut project = project_visible_to(&state, &id, principal.as_ref())
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let allowed = match principal.as_ref() {
+        None => true,
+        Some(p) => p.has_role(Role::Operator) || project.owner == p.id,
+    };
+    if !allowed {
+        return Err((StatusCode::NOT_FOUND, "project not found".to_string()));
+    }
+    let member_id = payload
+        .get("principal")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if member_id.is_empty() || member_id.len() > MAX_PRINCIPAL_ID_BYTES {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "member principal must be a non-empty id".into(),
+        ));
+    }
+    let role_name = payload
+        .get("role")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    let role = Role::parse(role_name).ok_or((
+        StatusCode::BAD_REQUEST,
+        format!("unknown role `{role_name}`"),
+    ))?;
+    if !project.add_member(member_id.clone(), role) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "the project owner cannot be added as a member".into(),
+        ));
+    }
+    state.projects.update(&project).map_err(store_error)?;
+    state.record_audit(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::PROJECT_MEMBER_ADDED,
+        None,
+        None,
+        Some(format!("project={id} member={member_id} role={role}")),
+    );
+    Ok(Json(project))
+}
+
+/// Remove a member from a project (Phase 16). The project owner or
+/// an Operator+ principal may manage members; anyone else gets 404.
+/// The owner cannot be removed (400); removing a non-member is 404.
+async fn remove_project_member(
+    State(state): State<AppState>,
+    Path((id, member_id)): Path<(Uuid, String)>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let mut project = project_visible_to(&state, &id, principal.as_ref())
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let allowed = match principal.as_ref() {
+        None => true,
+        Some(p) => p.has_role(Role::Operator) || project.owner == p.id,
+    };
+    if !allowed {
+        return Err((StatusCode::NOT_FOUND, "project not found".to_string()));
+    }
+    if project.owner == member_id {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "the project owner cannot be removed".into(),
+        ));
+    }
+    if !project.remove_member(&member_id) {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "project member not found".to_string(),
+        ));
+    }
+    state.projects.update(&project).map_err(store_error)?;
+    state.record_audit(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::PROJECT_MEMBER_REMOVED,
+        None,
+        None,
+        Some(format!("project={id} member={member_id}")),
+    );
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Today's usage vs limits for one project (Phase 16). Same
+/// visibility as get: a principal that may not see the project gets
+/// 404. Limits are `0` when unlimited.
+async fn get_project_quota(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let project = project_visible_to(&state, &id, principal.as_ref())
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let executions_today = state
+        .quota_usage
+        .project_count_today(&project.id.to_string());
+    let storage_bytes_used = state.project_storage_usage_bytes(&project.id);
+    Ok(Json(serde_json::json!({
+        "project_id": project.id,
+        "project": project.name,
+        "executions_today": executions_today,
+        "daily_execution_limit": project.daily_execution_limit,
+        "storage_bytes_used": storage_bytes_used,
+        "storage_limit_bytes": project.storage_limit_bytes,
+    })))
+}
+
 /// Create an agent session (Phase 14). The session starts empty; runs
 /// happen through `POST /v1/agent/sessions/:id/run` (Phase 15), the
 /// agent Rust API, or the CLI (`cortexenv agent session run`).
@@ -1750,7 +2151,7 @@ async fn execute(
     Extension(principal): Extension<Option<Principal>>,
     Json(payload): Json<Value>,
 ) -> Result<Json<ExecutionResult>, (StatusCode, String)> {
-    let request = parse_execution_request(payload)?;
+    let request = parse_execution_request(payload.clone())?;
     // OTel: exported when CORTEXENV_OTLP_ENDPOINT is set (see otel.rs);
     // otherwise this span only feeds the JSON logs. `enter()` (not
     // `entered()`) keeps the handler future `Send` for axum, matching
@@ -1762,7 +2163,14 @@ async fn execute(
         principal = principal.as_ref().map(|p| p.id.as_str()).unwrap_or("anonymous"),
     );
     let _execute_span_guard = execute_span.enter();
-    state.check_daily_quota(principal.as_ref())?;
+    // Phase 16: a `project_id` in the payload runs the job under that
+    // project (membership-checked, 404 when invisible) and counts it
+    // against the project's daily execution limit (429 when exceeded).
+    let project = resolve_execution_project(&state, &payload, principal.as_ref())?;
+    match &project {
+        Some(project) => state.check_daily_quota_for_project(principal.as_ref(), project)?,
+        None => state.check_daily_quota(principal.as_ref())?,
+    };
     let _principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
     let _permit = acquire_execution_slot(&state)?;
     state.metrics.record_started();
@@ -1788,11 +2196,25 @@ async fn execute(
         if let Some(staging) = staging {
             for entry in &result.artifacts {
                 if let Ok(bytes) = std::fs::read(staging.join(&entry.sha256)) {
+                    // Phase 16: a runtime-collected artifact that would
+                    // push the project past its storage limit is not
+                    // stored (the execution itself still succeeds; the
+                    // manifest entry stays, as it does without a durable
+                    // store at all).
+                    if let Some(project) = &project {
+                        if let Err(reason) =
+                            state.check_project_storage(project, bytes.len() as u64)
+                        {
+                            tracing::warn!(request_id = %request_id, project_id = %project.id, %reason, "skipping artifact over the project storage limit");
+                            continue;
+                        }
+                    }
                     let _ = state.jobs.store_artifact(
                         &bytes,
                         &entry.media_type,
                         principal.as_ref().map(|p| p.id.clone()),
                         None,
+                        project.as_ref().map(|project| project.id),
                         configured_artifact_ttl_days(),
                     );
                 }
@@ -1843,7 +2265,7 @@ async fn execute_async(
     headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Uuid>), (StatusCode, String)> {
-    let request = parse_execution_request(payload)?;
+    let request = parse_execution_request(payload.clone())?;
     request
         .validate()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
@@ -1882,10 +2304,19 @@ async fn execute_async(
     // Durable daily quota (Phase 14). Checked after the idempotency
     // lookup so a replayed key returns the same job without consuming
     // another unit of quota.
-    state.check_daily_quota(principal.as_ref())?;
+    // Phase 16: a `project_id` in the payload runs the job under that
+    // project (membership-checked, 404 when invisible) and counts it
+    // against the project's daily execution limit (429 when exceeded).
+    let project = resolve_execution_project(&state, &payload, principal.as_ref())?;
+    match &project {
+        Some(project) => state.check_daily_quota_for_project(principal.as_ref(), project)?,
+        None => state.check_daily_quota(principal.as_ref())?,
+    };
     let principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
     let id = request.id;
-    let record = JobRecord::new_queued(id, owner.clone(), request.clone(), idempotency_key.clone());
+    let mut record =
+        JobRecord::new_queued(id, owner.clone(), request.clone(), idempotency_key.clone());
+    record.project_id = project.as_ref().map(|project| project.id);
     match state.jobs.insert_queued(record) {
         Ok(true) => {}
         Ok(false) => {
@@ -1920,7 +2351,12 @@ async fn execute_async(
                 audit_kinds::EXECUTION_SUBMITTED,
                 Some(id),
                 None,
-                Some(format!("language={}", request.language)),
+                Some(match &project {
+                    Some(project) => {
+                        format!("language={} project={}", request.language, project.id)
+                    }
+                    None => format!("language={}", request.language),
+                }),
             );
             Ok((StatusCode::ACCEPTED, Json(id)))
         }
@@ -2464,6 +2900,17 @@ async fn upload_artifact(
     request
         .validate()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // Phase 16: an upload onto a job that ran under a project counts
+    // against that project's storage limit (413 when it would exceed
+    // it) and is attributed to the project.
+    let project = job
+        .project_id
+        .and_then(|project_id| state.projects.get(&project_id));
+    if let Some(project) = &project {
+        if let Err(reason) = state.check_project_storage(project, body.len() as u64) {
+            return Err((StatusCode::PAYLOAD_TOO_LARGE, reason));
+        }
+    }
     let meta = state
         .jobs
         .store_artifact(
@@ -2471,6 +2918,7 @@ async fn upload_artifact(
             &media_type,
             job.owner.clone(),
             Some(id),
+            project.as_ref().map(|project| project.id),
             configured_artifact_ttl_days(),
         )
         .map_err(store_error)?;
@@ -2875,6 +3323,7 @@ mod tests {
             quota_usage: Arc::new(DurableQuota::new_memory()),
             daily_principal_limit: 0,
             daily_org_limit: 0,
+            projects: Arc::new(ProjectStore::new_memory()),
             sessions: Arc::new(MemorySessionStore::new()),
             session_runner: None,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
@@ -2920,6 +3369,7 @@ mod tests {
             quota_usage: Arc::new(DurableQuota::new_memory()),
             daily_principal_limit: 1,
             daily_org_limit: 0,
+            projects: Arc::new(ProjectStore::new_memory()),
             sessions: Arc::new(MemorySessionStore::new()),
             session_runner: None,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
@@ -3831,6 +4281,7 @@ mod tests {
             quota_usage: Arc::new(DurableQuota::new_memory()),
             daily_principal_limit: 0,
             daily_org_limit: 0,
+            projects: Arc::new(ProjectStore::new_memory()),
             sessions: Arc::new(MemorySessionStore::new()),
             session_runner: runner,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
@@ -4556,6 +5007,32 @@ mod tests {
         panic!("job {id} did not reach status {wanted}");
     }
 
+    /// Wait until a job reaches a status, as one JWT principal.
+    /// Same polling contract as `wait_for_status`, with an
+    /// authorization header (open-mode polling would get 401 when
+    /// auth is configured).
+    async fn wait_for_status_as(
+        app: Router,
+        id: Uuid,
+        wanted: &str,
+        attempts: u32,
+        token: &str,
+    ) -> serde_json::Value {
+        for _ in 0..attempts {
+            let (status, value) = get_job_as(app.clone(), id, token).await;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
+            assert_eq!(status, StatusCode::OK);
+            if value.get("status").and_then(|s| s.as_str()) == Some(wanted) {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        panic!("job {id} did not reach status {wanted}");
+    }
+
     fn python_body(code: &str) -> serde_json::Value {
         serde_json::json!({"language": "python", "code": code})
     }
@@ -4698,6 +5175,7 @@ mod tests {
             quota_usage: Arc::new(DurableQuota::new_memory()),
             daily_principal_limit: 0,
             daily_org_limit: 0,
+            projects: Arc::new(ProjectStore::new_memory()),
             sessions: Arc::new(MemorySessionStore::new()),
             session_runner: None,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
@@ -5240,5 +5718,466 @@ mod tests {
             value["error"].as_str().unwrap().contains("cancelled"),
             "{value}"
         );
+    }
+
+    /// One HTTP call with an optional JWT, returning status + parsed body.
+    async fn authed_request(
+        app: Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            None => request.body(Body::empty()).unwrap(),
+        };
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value =
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn projects_crud_round_trip() {
+        let app = router(Arc::new(Runtime::default()));
+        // Empty name is rejected.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            None,
+            Some(serde_json::json!({"name": "  "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Create with defaults: daily limit 100, storage 1 GiB.
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            None,
+            Some(serde_json::json!({"name": "alpha", "org": "org-1"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["name"], "alpha");
+        assert_eq!(created["org"], "org-1");
+        assert_eq!(created["owner"], "anonymous");
+        assert_eq!(created["daily_execution_limit"], 100);
+        assert_eq!(created["storage_limit_bytes"], 1024 * 1024 * 1024);
+        assert_eq!(created["members"].as_array().unwrap().len(), 0);
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let (status, got) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(got["id"], id);
+        let (status, listed) = authed_request(app.clone(), "GET", "/v1/projects", None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+        // Unknown project is 404.
+        let (status, _) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{}", Uuid::new_v4()),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Delete, then it is gone.
+        let (status, _) = authed_request(
+            app.clone(),
+            "DELETE",
+            &format!("/v1/projects/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn project_members_are_managed_by_owner_or_operator() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let operator = mint_jwt("op", &["operator"], secret);
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let bob = mint_jwt("bob", &[], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        // A plain user cannot create a project.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            Some(&bob),
+            Some(serde_json::json!({"name": "nope"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        // The operator creates one (owner jwt:op).
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            Some(&operator),
+            Some(serde_json::json!({"name": "alpha"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["owner"], "jwt:op");
+        // A non-member cannot see it; a member can.
+        let (status, _) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}"),
+            Some(&bob),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Unknown role is rejected.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&operator),
+            Some(serde_json::json!({"principal": "jwt:alice", "role": "wizard"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The owner cannot be added as a member.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&operator),
+            Some(serde_json::json!({"principal": "jwt:op", "role": "user"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Add Alice as a developer member.
+        let (status, updated) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&operator),
+            Some(serde_json::json!({"principal": "jwt:alice", "role": "developer"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["members"].as_array().unwrap().len(), 1);
+        assert_eq!(updated["members"][0]["principal"], "jwt:alice");
+        assert_eq!(updated["members"][0]["role"], "developer");
+        // Alice can now see the project; Bob still cannot.
+        let (status, _) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}"),
+            Some(&bob),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // A member who is not the owner cannot manage members.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&alice),
+            Some(serde_json::json!({"principal": "jwt:bob", "role": "user"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // The owner cannot be removed; removing Alice works, twice fails.
+        let (status, _) = authed_request(
+            app.clone(),
+            "DELETE",
+            &format!("/v1/projects/{id}/members/jwt:op"),
+            Some(&operator),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = authed_request(
+            app.clone(),
+            "DELETE",
+            &format!("/v1/projects/{id}/members/jwt:alice"),
+            Some(&operator),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = authed_request(
+            app.clone(),
+            "DELETE",
+            &format!("/v1/projects/{id}/members/jwt:alice"),
+            Some(&operator),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn project_daily_quota_enforced_on_sync_and_async_execute() {
+        let app = router(Arc::new(Runtime::default()));
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            None,
+            Some(serde_json::json!({"name": "limited", "daily_execution_limit": 1})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let mut body = python_body("print('one')");
+        body["project_id"] = serde_json::json!(id);
+        // First sync execution under the project runs.
+        let (status, _) =
+            authed_request(app.clone(), "POST", "/v1/execute", None, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::OK);
+        // Second sync execution hits the project daily limit: 429.
+        let (status, value) =
+            authed_request(app.clone(), "POST", "/v1/execute", None, Some(body.clone())).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{value}");
+        // The project quota endpoint reports usage vs limit.
+        let (status, quota) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}/quota"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(quota["executions_today"], 1);
+        assert_eq!(quota["daily_execution_limit"], 1);
+        assert_eq!(quota["storage_bytes_used"], 0);
+        // Async submission under the exhausted project is also 429.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/execute/async",
+            None,
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        // Unknown project is 404; malformed project id is 400.
+        let mut unknown = python_body("print('x')");
+        unknown["project_id"] = serde_json::json!(Uuid::new_v4().to_string());
+        let (status, _) =
+            authed_request(app.clone(), "POST", "/v1/execute", None, Some(unknown)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let mut malformed = python_body("print('x')");
+        malformed["project_id"] = serde_json::json!("not-a-uuid");
+        let (status, _) =
+            authed_request(app.clone(), "POST", "/v1/execute", None, Some(malformed)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn project_membership_gates_execution_and_quota() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let operator = mint_jwt("op", &["operator"], secret);
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let bob = mint_jwt("bob", &[], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            Some(&operator),
+            Some(serde_json::json!({"name": "alpha"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&operator),
+            Some(serde_json::json!({"principal": "jwt:alice", "role": "developer"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let mut body = python_body("print('member run')");
+        body["project_id"] = serde_json::json!(id);
+        // Alice (member) runs under the project; Bob (non-member) gets 404.
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/execute",
+            Some(&alice),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/execute",
+            Some(&bob),
+            Some(body.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Bob cannot read the project quota either; Alice can, and it
+        // shows her one execution.
+        let (status, _) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}/quota"),
+            Some(&bob),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, quota) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}/quota"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(quota["executions_today"], 1);
+        assert_eq!(quota["daily_execution_limit"], 100);
+    }
+
+    #[tokio::test]
+    async fn project_storage_limit_gates_uploads_and_reports_usage() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let operator = mint_jwt("op", &["operator"], secret);
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            Some(&operator),
+            Some(serde_json::json!({
+                "name": "tiny",
+                "daily_execution_limit": 0,
+                "storage_limit_bytes": 10
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&operator),
+            Some(serde_json::json!({"principal": "jwt:alice", "role": "developer"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        // Run one async job under the project.
+        let mut body = python_body("print('ok')");
+        body["project_id"] = serde_json::json!(id);
+        let (status, job_id) = submit_async_as(app.clone(), body, &alice).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let job_id = job_id.expect("job id");
+        wait_for_status_as(app.clone(), job_id, "completed", 100, &alice).await;
+        // A 5-byte upload fits; the quota endpoint reports 5 bytes used.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{job_id}/artifacts"))
+                    .header("authorization", format!("Bearer {alice}"))
+                    .header("x-artifact-name", "a.txt")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("12345"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let (status, quota) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}/quota"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(quota["storage_bytes_used"], 5);
+        assert_eq!(quota["storage_limit_bytes"], 10);
+        assert_eq!(quota["executions_today"], 1);
+        // A further 6 bytes would exceed the 10-byte limit: 413, and
+        // usage is unchanged.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{job_id}/artifacts"))
+                    .header("authorization", format!("Bearer {alice}"))
+                    .header("x-artifact-name", "b.txt")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("123456"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let (status, quota) = authed_request(
+            app.clone(),
+            "GET",
+            &format!("/v1/projects/{id}/quota"),
+            Some(&alice),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(quota["storage_bytes_used"], 5);
     }
 }

@@ -104,12 +104,16 @@ cannot call it. Two supported shapes:
 
 ## What is NOT verified yet
 
-- No end-to-end run against a live server in this VM (no browser here);
-  the flow is verified by unit tests + build only. Run the checklist in
-  `docs/` (Phase 8 report) against a staging host before pilot.
-- Visual/accessibility review in a real browser is still open.
+- Visual/accessibility review in a real browser is still open (the
+  static pass + in-browser checks in `tests/e2e/a11y.spec.ts` cover
+  metadata, labels, `lang` switching and 390 px overflow only).
 - Parquet analysis, live stdout streaming, WS auth, and org/project
   endpoints all need backend work (see Phase 9 / later phases).
+- The E2E suite runs against the prebuilt debug API binary (the
+  working tree did not compile when the tests were written); re-run
+  after the next `cargo build`. The suite also exposed a server bug:
+  the global rate limiter is effectively burst 20, 1 req / 10 s (see
+  `docs/frontend-e2e.md`).
 
 ## Tests
 
@@ -119,3 +123,12 @@ validation, the NL→Python composer, i18n completeness (every EN key
 exists in MM), session storage rules, metrics parsing, and
 result-table extraction. `npm run build` typechecks and builds into
 `web/dist`.
+
+`npm run test:e2e` — Playwright end-to-end tests against a live local
+API server + the built frontend (see `docs/frontend-e2e.md` for the
+full design and the rate-limit caveats): browser UI specs (login,
+run, history, usage, a11y) in `tests/e2e/*.spec.ts` under the
+`chromium` project, plus HTTP-level specs (`tests/e2e/api.spec.ts`,
+project `api`) that run with no browser at all. Shortcuts:
+`npm run test:e2e:api` (API level only), `npm run test:e2e:ui`
+(browser level only, single invocation).

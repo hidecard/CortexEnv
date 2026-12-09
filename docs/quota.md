@@ -25,7 +25,28 @@ submission does not consume quota twice).
   way instead of failing the server start. Pruning keeps today and
   yesterday only.
 
-## What is still in-memory (by design)
+## Per-project daily quota (Phase 16)
+
+Projects (`docs/projects.md`) have their own daily execution limit,
+counted in the same counter file: each day bucket also carries a
+`projects` map keyed by project UUID string. Every admitted sync/async
+execution submitted with a `project_id` counts once against the
+project's limit, in addition to the caller's per-principal and
+per-org limits; all three are checked together before any counter
+moves, so a rejection on one scope consumes no quota on the others.
+Exceeding the project limit returns `429` naming the project.
+
+- `GET /v1/projects/:id/quota` returns the project's usage vs limits:
+  `{project_id, project, executions_today, daily_execution_limit,
+  storage_bytes_used, storage_limit_bytes}`.
+- Project counts rebuild from the job store like principal counts
+  (`JobRecord` stores the project id), so a lost counter file recovers
+  today's per-project counts for async jobs. Sync executions under a
+  project live in the counter file alone, as with principal counts.
+
+The project storage limit is enforced separately (see
+`docs/projects.md`): artifact bytes attributed to the project, uploads
+refused with `413` when they would exceed it.
 
 - **Per-principal request-rate token buckets** (`auth.rs`) — short-lived
   burst control; losing them on restart only briefly loosens the rate
