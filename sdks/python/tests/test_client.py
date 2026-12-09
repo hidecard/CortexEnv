@@ -567,6 +567,22 @@ class StubTestCase(unittest.TestCase):
             f"wss://example.test:8443/v1/stream?id={JOB_ID}",
         )
 
+    def test_stream_url_appends_token_when_auth_configured(self):
+        # Phase 18: the WS handshake cannot carry headers, so the
+        # credential travels as ?token= (api_key wins over jwt).
+        self.assertEqual(
+            CortexEnvClient("http://127.0.0.1:8080", api_key="secret-key").stream_url(JOB_ID),
+            f"ws://127.0.0.1:8080/v1/stream?id={JOB_ID}&token=secret-key",
+        )
+        self.assertEqual(
+            CortexEnvClient("http://127.0.0.1:8080", jwt="jwt-token").stream_url(JOB_ID),
+            f"ws://127.0.0.1:8080/v1/stream?id={JOB_ID}&token=jwt-token",
+        )
+        self.assertEqual(
+            CortexEnvClient("http://127.0.0.1:8080", api_key="k", jwt="j").stream_url(JOB_ID),
+            f"ws://127.0.0.1:8080/v1/stream?id={JOB_ID}&token=k",
+        )
+
 
 @unittest.skipUnless(
     os.environ.get("CORTEXENV_TEST_BASE_URL"),

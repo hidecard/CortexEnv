@@ -144,21 +144,24 @@ until it is terminal. The server sends the `JobStatus` snapshot every
 send incremental stdout/stderr, so output appears when the run
 finishes.
 
-**WebSocket caveat:** the API accepts credentials only as HTTP
-headers, and a WebSocket cannot send custom headers. When auth is
-configured, the WS upgrade is rejected (401) and the SDK falls back
-to polling `GET /v1/executions/:id` once a second (after up to 4 WS
-reconnect attempts). The live stream works directly only on servers
-without auth configured (local trusted dev). The credential is never
-put in the WS URL. Default transport is polling; `waitFor()` always
-polls.
+**WebSocket auth (Phase 18):** a WebSocket cannot send custom
+headers, so the client appends its credential as a `?token=<redacted>
+query parameter on the stream URL (`streamUrl()`), and the server
+validates it through the same API-key/JWT path as header auth. The
+server never logs the query string (request log records the path
+only) — but the token is in the URL, so never log or share it.
+`followJob()` uses the live stream whenever a global `WebSocket`
+exists, with up to 4 reconnect attempts, then falls back to polling
+`GET /v1/executions/:id` once a second. `waitFor()` always polls.
 
 `JobStatus` collapses states: queued/starting/running all read as
 `"running"`; timed_out/cancelled/expired all read as `"failed"` with
 a fixed message (`"execution timed out"` / `"execution was
-cancelled"` / `"execution expired"`). If a job disappears mid-stream
-the server sends `{"status":"not_found"}`; `followJob()` maps that to
-a failed status.
+cancelled"` / `"execution expired"`). A non-zero exit also reads as
+`"failed"` (Phase 17) with error `"execution exited with code N"`
+and the `result` kept, so the traceback survives. If a job disappears
+mid-stream the server sends `{"status":"not_found"}`; `followJob()`
+maps that to a failed status.
 
 ## Artifacts (request-time)
 

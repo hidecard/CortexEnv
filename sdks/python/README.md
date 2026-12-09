@@ -63,6 +63,9 @@ body** (not an object); `client.execute_async()` returns that UUID string.
 `{"status": "failed", "error": "..."}`. Timed-out, cancelled and
 expired jobs all surface as `failed` with the messages
 "execution timed out" / "execution was cancelled" / "execution expired".
+A non-zero exit also surfaces as `failed` (Phase 17) with error
+`"execution exited with code N"` and the `result` kept on the status
+(exit code + stdout/stderr), so the traceback is not lost.
 
 ## Idempotency
 
@@ -119,11 +122,16 @@ every 100 ms until the job is terminal, then closes. `urllib` cannot
 speak WebSocket, so this SDK gives you two options:
 
 - `client.stream_url(job_id)` — builds the `ws://` / `wss://` URL for
-  your own WebSocket client (http → ws, https → wss). Note browsers
-  cannot send auth headers on a WebSocket handshake.
+  your own WebSocket client (http → ws, https → wss). When the client
+  holds a credential it is appended as a `?token=<redacted> query
+  parameter (Phase 18): a handshake cannot carry auth headers, so the
+  server accepts the same API-key/JWT credential in the query string
+  and validates it through the same path as header auth. The server
+  never logs the query string — but the token is in the URL, so never
+  log or share it.
 - `client.wait_for(job_id, poll_interval=1.0, timeout=...)` — HTTP
-  polling fallback; use this whenever auth headers matter. Raises
-  `TimeoutError` if the timeout elapses (the job keeps running).
+  polling fallback. Raises `TimeoutError` if the timeout elapses (the
+  job keeps running).
 
 ## Limits and defaults
 
@@ -179,7 +187,7 @@ queued/starting cancel reaches `cancelled` — the contract pinned by
 ## Tests
 
 ```bash
-python3 -m unittest discover -s sdks/python/tests -v   # stub server only: 31 tests, 30 pass, 1 skipped
+python3 -m unittest discover -s sdks/python/tests -v   # stub server only: 32 tests, 31 pass, 1 skipped
 CORTEXENV_TEST_BASE_URL=http://127.0.0.1:8080 python3 -m unittest discover -s sdks/python/tests -v
 ```
 

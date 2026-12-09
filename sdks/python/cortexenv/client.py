@@ -21,9 +21,9 @@ Notes verified against ``crates/sandbox-api/src/lib.rs``:
 - ``GET /v1/stream`` is a WebSocket that sends a ``JobStatus`` JSON
   every 100 ms until terminal. ``urllib`` cannot speak WebSocket, so
   this SDK provides :meth:`stream_url` (build the ws/wss URL for your
-  own WebSocket client) and :meth:`wait_for` (HTTP polling fallback —
-  use this from browsers too, since browsers cannot send auth headers
-  on a WebSocket handshake).
+  own WebSocket client — it appends ``?token=`` when a credential is
+  configured, since a handshake cannot carry auth headers) and
+  :meth:`wait_for` (HTTP polling fallback).
 """
 
 from __future__ import annotations
@@ -431,15 +431,23 @@ class CortexEnvClient:
         """WebSocket URL for GET /v1/stream?id=... (ws:// or wss://).
 
         Same conversion as the web client: http -> ws, https -> wss.
-        Note: browsers cannot send auth headers on a WebSocket
-        handshake, so the server only sees what the URL / cookies
-        carry — use :meth:`wait_for` polling when auth headers matter.
+        When the client holds a credential it is appended as a
+        ``?token=`` query parameter (Phase 18, same as the web
+        client): a WebSocket handshake cannot carry auth headers, so
+        the server accepts the same API-key/JWT credential in the
+        query string and validates it through the same path as header
+        auth. The server never logs the query string (path only), but
+        the token is in the URL — never log or share it.
         """
         base = self.base_url or "http://127.0.0.1:8080"
         parsed = urllib.parse.urlparse(base)
         scheme = "wss" if parsed.scheme == "https" else "ws"
         netloc = parsed.netloc or parsed.path
-        query = urllib.parse.urlencode({"id": job_id})
+        params = {"id": job_id}
+        credential = self.api_key or self.jwt
+        if credential:
+            params["token"] = credential
+        query = urllib.parse.urlencode(params)
         return urllib.parse.urlunparse((scheme, netloc, "/v1/stream", "", query, ""))
 
     def wait_for(

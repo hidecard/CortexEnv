@@ -88,6 +88,17 @@ pub const REQUEST_ID_HEADER_NAME: &str = "x-request-id";
 /// header set by `SetRequestIdLayer`; when the header is absent (unit
 /// tests calling the middleware directly) the id is reported as `unknown`
 /// instead of inventing a second identifier.
+/// The request path recorded in the `http_request` span and the
+/// `http_response` log line. This is the URI path ONLY — never the query
+/// string. That matters since Phase 18: `GET /v1/stream` accepts the
+/// credential as a `?token=` query parameter (browsers cannot send
+/// custom headers on a WebSocket upgrade), and logging the query would
+/// leak the credential into server logs. The audit failure detail in
+/// `authenticate` likewise records method + path only.
+pub fn request_log_path(uri: &axum::http::Uri) -> &str {
+    uri.path()
+}
+
 pub async fn trace_requests(request: Request<axum::body::Body>, next: Next) -> Response {
     let request_id = request
         .headers()
@@ -96,7 +107,7 @@ pub async fn trace_requests(request: Request<axum::body::Body>, next: Next) -> R
         .unwrap_or("unknown")
         .to_string();
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let path = request_log_path(request.uri()).to_string();
     let started = Instant::now();
     let span = tracing::info_span!(
         "http_request",
@@ -136,6 +147,23 @@ mod tests {
         // both outcomes are fine, the point is no panic and a bool.
         let _ = init_logging();
         let _ = init_logging();
+    }
+
+    #[test]
+    fn request_log_path_never_includes_the_query_string() {
+        // Phase 18 regression test: /v1/stream carries the credential
+        // as ?token=, so the logged path must drop the whole query.
+        let uri: axum::http::Uri =
+            "/v1/stream?id=11111111-1111-1111-1111-111111111111&token=SECRET-TOKEN-VALUE"
+                .parse()
+                .unwrap();
+        let path = request_log_path(&uri);
+        assert_eq!(path, "/v1/stream");
+        assert!(!path.contains("SECRET-TOKEN-VALUE"));
+        assert!(!path.contains("token="));
+        assert!(!path.contains("id="));
+        let plain: axum::http::Uri = "/health".parse().unwrap();
+        assert_eq!(request_log_path(&plain), "/health");
     }
 
     #[test]

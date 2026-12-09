@@ -59,8 +59,10 @@ in plain Node — no VS Code needed:
   bound to the session's owner: a 404 means unknown session or a
   session owned by someone else, and a 422 means the run itself
   failed.
-- **Runtimes:** python and javascript only (the runtimes `/v1/execute`
-  accepts). TypeScript, shell, and wasm files are not mapped.
+- **Runtimes:** python and javascript only (the extension maps `.py`
+  / `.js` files; the API itself also accepts wasm, but there is no
+  file-extension mapping for it). TypeScript and shell files are not
+  mapped.
 - The extension is a skeleton: no tree view, no inline result
   decorations, no debugger integration — those are follow-ups, not
   this phase.

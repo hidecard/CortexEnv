@@ -101,4 +101,18 @@ describe("CortexEnvClient", () => {
     const url = client.streamUrl("11111111-1111-1111-1111-111111111111");
     expect(url).toBe("ws://127.0.0.1:8080/v1/stream?id=11111111-1111-1111-1111-111111111111");
   });
+
+  it("appends the credential as ?token= on the stream URL when authed", () => {
+    const client = new CortexEnvClient("http://127.0.0.1:8080", {
+      kind: "api-key",
+      credential: "k-secret",
+    });
+    const url = client.streamUrl("11111111-1111-1111-1111-111111111111");
+    expect(url).toBe(
+      "ws://127.0.0.1:8080/v1/stream?id=11111111-1111-1111-1111-111111111111&token=k-secret",
+    );
+    // No credential, no token parameter (open server).
+    const open = new CortexEnvClient("http://127.0.0.1:8080", null);
+    expect(open.streamUrl("11111111-1111-1111-1111-111111111111")).not.toContain("token=");
+  });
 });

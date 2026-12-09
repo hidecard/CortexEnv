@@ -1,0 +1,129 @@
+# GitLab CI (Phase 18, TODO 401) — GitLab counterpart of the GitHub
+# Actions workflow in `.github/workflows/ci.yml`.
+#
+# Mirrors the GitHub CI intent:
+#   - `cargo fmt --all -- --check`
+#   - `cargo test --workspace`
+#   - web `npm test` + `npm run build`
+#   - release-checksums build + verify (`scripts/release-checksums.sh`)
+#   - Docker build + Trivy scan + health smoke test
+#
+# UNTESTED AGAINST A REAL GITLAB RUNNER. This file was written from the
+# GitHub workflow and the local scripts, and only YAML-parsed locally
+# (python3 -c yaml.safe_load). It has never run on GitLab: no runner,
+# image, cache, or Docker-in-Docker behaviour has been verified, and the
+# release job's full `--release` build of six binaries is slow
+# (~30 min locally). Do not treat a green GitLab pipeline as evidence
+# until a real run has been observed; the GitHub Actions runs remain the
+# verified CI evidence. Differences from GitHub CI, deliberate:
+#   - No Windows job: GitLab shared runners are Linux; the Windows
+#     cortexenv.exe build stays in `.github/workflows/release.yml`.
+#   - The release-checksums job runs on main-branch pushes (not tags):
+#     the script only builds + verifies a bundle, it never publishes.
+#     The GitHub release/publish flow is untouched.
+#   - Trivy runs as a container image (aquasecurity/trivy) instead of
+#     the GitHub Action; the CRITICAL + ignore-unfixed gate is the same.
+#   - The web job does NOT run the Playwright E2E suite: it needs a
+#     Chromium download and the debug server binary, which the GitHub
+#     workflow does not run either. `npm test` (vitest) + build only.
+#
+# Runner requirements: a Linux runner with Docker-in-Docker for the
+# `docker` job (service `docker:24-dind`); the other jobs need no
+# Docker. If DinD is unavailable, delete the `docker` job — the
+# format/test/web/release jobs are independent of it.
+
+stages:
+  - test
+  - release
+  - docker
+
+variables:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
+  # Keep the web install reproducible and offline-friendly.
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+
+default:
+  interruptible: true
+
+# --- Rust: format check + full workspace tests -------------------------
+# Mirrors the GitHub `format-and-test` job (Linux leg). The workspace
+# targets Linux-only isolation dependencies, so one Linux job is the
+# whole test story here.
+
+format-and-test:
+  stage: test
+  image: rust:1-bookworm
+  cache:
+    key: cargo-$CI_COMMIT_REF_SLUG
+    paths:
+      - .cargo/registry
+      - target/
+  script:
+    - rustup component add rustfmt
+    - cargo fmt --all -- --check
+    - cargo test --workspace
+
+# --- Web: unit tests + production build --------------------------------
+# Mirrors the intent of the web suite (vitest 62 tests + `tsc -b &&
+# vite build`). No Playwright E2E here (see the file header).
+
+web:
+  stage: test
+  image: node:24-bookworm
+  cache:
+    key: npm-$CI_COMMIT_REF_SLUG
+    paths:
+      - .npm/
+      - web/node_modules/
+  script:
+    - cd web
+    - npm ci
+    - npm test
+    - npm run build
+
+# --- Release checksums: build the bundle, verify the manifest ---------
+# `scripts/release-checksums.sh build` compiles the six release
+# binaries, stages them with sbom.json + dependency-audit.json, and
+# writes SHA256SUMS; `verify` re-checks the manifest. The script
+# refuses a stale SBOM (Cargo.lock package count must match
+# docs/sbom.json), so regenerate the SBOM before tagging a release.
+# Slow by design (~30 min locally); runs on main only, never publishes.
+
+release-checksums:
+  stage: release
+  image: rust:1-bookworm
+  rules:
+    - if: $CI_COMMIT_BRANCH == "main"
+  cache:
+    key: cargo-release-$CI_COMMIT_REF_SLUG
+    paths:
+      - .cargo/registry
+      - target/
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq python3 > /dev/null
+  script:
+    - bash scripts/release-checksums.sh build dist/release
+    - bash scripts/release-checksums.sh verify dist/release
+  artifacts:
+    paths:
+      - dist/release/SHA256SUMS
+    expire_in: 1 week
+
+# --- Docker: build, Trivy scan, health smoke test ---------------------
+# Mirrors the GitHub `docker` job. Needs a runner with Docker-in-Docker;
+# the scan gate is identical: fail only on CRITICAL findings that have a
+# fix available (`--ignore-unfixed`).
+
+docker:
+  stage: docker
+  image: docker:24
+  services:
+    - docker:24-dind
+  variables:
+    DOCKER_TLS_CERTDIR: "/certs"
+  script:
+    - docker build --tag cortexenv:ci .
+    - docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasecurity/trivy:0.24.0 image --format table --exit-code 1 --ignore-unfixed --severity CRITICAL cortexenv:ci
+    - bash scripts/docker-smoke-test.sh

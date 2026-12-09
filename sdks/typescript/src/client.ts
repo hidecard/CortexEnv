@@ -236,13 +236,22 @@ export class CortexEnvClient {
   /**
    * WebSocket URL for GET /v1/stream?id=... (same origin rules apply).
    * With no base URL there is no browser origin in Node, so it defaults
-   * to http://127.0.0.1:8080.
+   * to http://127.0.0.1:8080. When the client holds a credential it is
+   * appended as a `?token=<redacted> query parameter (Phase 18, same as the
+   * web client): a WebSocket cannot send custom headers, so the server
+   * accepts the same API-key/JWT credential in the query string and
+   * validates it through the same path as header auth. The server
+   * never logs the query string (path only), but the token is in the
+   * URL — it can appear in proxy logs, so never log or share this URL.
    */
   streamUrl(jobId: string): string {
     const base = this.baseUrl || "http://127.0.0.1:8080";
     const ws = new URL("/v1/stream", base);
     ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
     ws.searchParams.set("id", jobId);
+    if (this.hasAuth) {
+      ws.searchParams.set("token", this.auth!.credential);
+    }
     return ws.toString();
   }
 
@@ -508,18 +517,21 @@ export class CortexEnvClient {
 // the job is terminal — it does NOT send incremental stdout/stderr, so
 // output appears when the run finishes.
 //
-// Auth caveat: the API accepts credentials only as HTTP headers, and a
-// browser WebSocket cannot send custom headers. When auth is configured
-// on the server, the WebSocket upgrade is rejected (401) and this module
-// falls back to polling GET /v1/executions/:id once a second. The live
-// stream works directly only on servers without auth configured (local
-// trusted dev). A query-token or cookie WS auth mechanism is a backend
-// change for a later phase; it is NOT worked around here (putting the
-// credential in the WS URL would leak it into logs).
+// Auth (Phase 18): the server accepts the credential as a `?token=<redacted>
+// query parameter on GET /v1/stream, validated through the same path
+// as header auth, so a WebSocket CAN authenticate now —
+// `streamUrl()` appends the token when the client holds a credential
+// and `followJob()` uses the live stream. The server never logs the
+// query string (request log records the path only), but the token is
+// in the URL: it can appear in proxy logs, so never log or share the
+// stream URL. When the upgrade is still rejected (bad credential,
+// wrong job owner) the client falls back to polling
+// GET /v1/executions/:id once a second (after up to 4 WS reconnect
+// attempts).
 //
-// In Node, the WebSocket path is used only when a global WebSocket exists
-// AND no auth is configured on the client; otherwise polling is used.
-// Default transport is polling.
+// In Node, the WebSocket path is used only when a global WebSocket exists;
+// otherwise polling is used. Default transport is polling only when
+// there is no WebSocket implementation in the environment.
 
 export function followJob(
   client: CortexEnvClient,
@@ -586,9 +598,10 @@ export function followJob(
 
   function connectWs(): void {
     if (stopped || finished) return;
-    // No global WebSocket (or auth configured, which the WS upgrade
-    // cannot carry) -> polling from the start.
-    if (typeof WebSocket === "undefined" || client.hasAuth) {
+    // No global WebSocket -> polling from the start. Auth is no longer
+    // a reason to skip the socket: streamUrl() carries the credential
+    // as ?token= (Phase 18).
+    if (typeof WebSocket === "undefined") {
       startPolling();
       return;
     }

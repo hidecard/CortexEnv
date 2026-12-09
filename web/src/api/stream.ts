@@ -4,14 +4,16 @@
 // the job is terminal — it does NOT send incremental stdout/stderr, so
 // output appears when the run finishes.
 //
-// Auth caveat: the API accepts credentials only as HTTP headers, and a
-// browser WebSocket cannot send custom headers. When auth is configured
-// on the server, the WebSocket upgrade is rejected (401) and this module
-// falls back to polling GET /v1/executions/:id once a second. The live
-// stream works directly only on servers without auth configured (local
-// trusted dev). A query-token or cookie WS auth mechanism is a backend
-// change for a later phase; it is NOT worked around here (putting the
-// credential in the WS URL would leak it into logs).
+// Auth (Phase 18): the client appends its credential as a `?token=`
+// query parameter (see `CortexEnvClient.streamUrl`): a browser
+// WebSocket cannot send custom headers, so the server accepts the same
+// API-key/JWT credential in the query string and validates it through
+// the same path as header auth. The server never logs the query string
+// (request log records the path only), but the token is in the URL —
+// it can appear in browser history and in proxy logs, which is the
+// accepted trade-off for a live stream on an authenticated server.
+// When the upgrade is still rejected (bad credential, wrong job owner)
+// this module falls back to polling GET /v1/executions/:id once a second.
 
 import type { CortexEnvClient } from "./client";
 import type { JobStatus } from "./types";

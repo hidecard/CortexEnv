@@ -57,7 +57,8 @@ For a JavaScript kernel, install a second kernelspec with
 ## Tests
 
 ```sh
-# needs ipykernel + jupyter_client (the venv used in Phase 14 has them):
+# needs ipykernel + jupyter_client in a venv, e.g.:
+#   python3 -m venv .venv && .venv/bin/pip install ipykernel jupyter_client
 PYTHONPATH=integrations/jupyter python -m unittest discover -s integrations/jupyter/tests -v
 ```
 

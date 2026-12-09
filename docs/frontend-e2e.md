@@ -42,6 +42,13 @@ that prove the UI works.
   same, bad file type and bad-Parquet files rejected with an error,
   remove clears the file. Upload is client-side parsing
   (`web/src/data/files.ts`); no server round-trip is involved.
+- `tests/e2e/stream.spec.ts` — live WebSocket streaming (Phase 18):
+  a run's terminal status arrives as a real WS frame (tracked via a
+  `window.WebSocket` wrapper installed before the app loads — the
+  status line shows `(websocket)` while running and a `completed`
+  frame is seen on a socket), and closing the socket once mid-run
+  reconnects (a second socket opens) and still reaches `completed`.
+  The WS authenticates with `?token=` (see below).
 - `tests/e2e/api.spec.ts` — health, 401 without/wrong key, sync
   execute, malformed contract → 400, async execute → poll to completed
   → appears in history, non-zero exit recorded as failed with the
@@ -161,10 +168,33 @@ Done without a browser, 2026-12-09:
   (the diagram-text fix of 2026-12-09 changed fills; a visual check
   is still open).
 
+## WebSocket auth via `?token=` (fixed in Phase 18)
+
+A browser WebSocket cannot send custom headers, so with auth
+configured the `/v1/stream` upgrade used to be rejected (401) and
+the app always fell back to polling. Phase 18 accepts an optional
+`token` query parameter on `GET /v1/stream` (`crates/sandbox-api/src/lib.rs`,
+`authenticate` + `stream_query_token`): it is validated through the
+exact same API-key/JWT path as the `Authorization` / `X-Api-Key`
+headers — no new auth scheme — and the resulting principal is used
+for the existing `job_visible_to` check. An invalid or missing
+credential is still rejected with the existing 401; a valid token
+for a job the principal may not see still returns 404.
+
+Security trade-off, stated honestly: a credential in a URL can
+appear in browser history and in any proxy that logs full request
+URLs — that is a client-side concern the server cannot fix, and the
+reason the header path stays preferred everywhere headers are
+possible. What the server does guarantee: its own request log never
+records the query string (`observability::request_log_path` returns
+the path only, pinned by a test), and the auth-failure audit event
+records method + path only (pinned by the Rust WS test, which
+asserts no audit detail contains either the valid or the invalid
+token value). The frontend appends the token only when it holds a
+credential (`CortexEnvClient.streamUrl`); the polling fallback is
+kept for upgrades that are still rejected.
+
 ## What is still NOT covered
 
-- Live WebSocket streaming with auth (the browser cannot send auth
-  headers, so the app polls; the 429-tolerant polling path *is*
-  covered by the run specs).
 - Parquet analysis, org/project endpoints, multi-user / multi-key
   behaviour.

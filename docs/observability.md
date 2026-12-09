@@ -25,6 +25,10 @@ init_logging`). Filter with `CORTEXENV_LOG` (or `RUST_LOG`), default
 - The request middleware logs one `http_request` span and one
   `http_response` line per request with `request_id`, `method`, `path`,
   `status`, `duration_ms`.
+- Query strings are never logged — only the path. That is what makes
+  the WebSocket `?token=<redacted> auth safe to use (Phase 18): the
+  credential cannot appear in server logs even though it travels in
+  the stream URL. Never log a stream URL yourself either.
 - Execution results carry the same id as `ExecutionResult.id`; async
   jobs are addressed by job id (`/v1/executions/:id`). Join logs →
   metrics → audit by `request_id` / `job_id`.

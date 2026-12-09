@@ -100,12 +100,26 @@ export class CortexEnvClient {
     return `${this.baseUrl}${path}`;
   }
 
-  /** WebSocket URL for GET /v1/stream?id=... (same origin rules apply). */
+  /**
+   * WebSocket URL for GET /v1/stream?id=... (same origin rules apply).
+   * When the client holds a credential it is appended as a `?token=`
+   * query parameter (Phase 18): a browser WebSocket cannot send custom
+   * headers, so the server accepts the same API-key/JWT credential in
+   * the query string and validates it through the same path as header
+   * auth. The server never logs the query string (path only), but the
+   * token is in the URL: it can appear in browser history and in any
+   * proxy that logs full URLs — that is the accepted trade-off for a
+   * live stream on an authenticated server; without a credential the
+   * parameter is omitted and the stream works only on open servers.
+   */
   streamUrl(jobId: string): string {
     const base = this.baseUrl || (typeof window !== "undefined" ? window.location.origin : "http://127.0.0.1:8080");
     const ws = new URL("/v1/stream", base);
     ws.protocol = ws.protocol === "https:" ? "wss:" : "ws:";
     ws.searchParams.set("id", jobId);
+    if (this.auth && this.auth.credential.length > 0) {
+      ws.searchParams.set("token", this.auth.credential);
+    }
     return ws.toString();
   }
 

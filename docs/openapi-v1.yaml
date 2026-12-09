@@ -82,7 +82,7 @@ paths:
         - $ref: '#/components/parameters/ExecutionId'
       responses:
         '200':
-          description: Current job state (JobStatus: running, completed with result, or failed with error and — since Phase 17 — the result when one exists, e.g. a non-zero exit keeps its exit code + stderr).
+          description: "Current job state (JobStatus: running, completed with result, or failed with error and — since Phase 17 — the result when one exists, e.g. a non-zero exit keeps its exit code + stderr)."
           content:
             application/json:
               schema: { $ref: '#/components/schemas/JobStatus' }
@@ -317,6 +317,17 @@ paths:
           in: query
           required: true
           schema: { type: string, format: uuid }
+        - name: token
+          in: query
+          required: false
+          description: >-
+            Optional credential for browser WebSocket upgrades, which
+            cannot send custom headers. Validated through the same
+            API-key/JWT path as the Authorization / X-Api-Key headers;
+            no new auth scheme. The server never logs the query string
+            (request log records the path only), but the token is in the
+            URL — it can appear in browser history and proxy logs.
+          schema: { type: string }
       responses:
         '101': { description: Switching Protocols }
         '400': { $ref: '#/components/responses/InvalidRequest' }

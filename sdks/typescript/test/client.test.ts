@@ -1,7 +1,8 @@
 // Tests for @cortexenv/sdk — node:test + node:assert, stub fetch only.
 // Run: node --test test/client.test.ts   (Node 24 type stripping, no build)
-// No live server is needed; the WebSocket transport is covered only via
-// streamUrl() + the polling fallback (a live WS server is out of scope here).
+// No live server is needed; the WebSocket transport is covered via
+// streamUrl() + a FakeWebSocket in the followJob test (a live WS server
+// is out of scope here).
 import test from "node:test";
 import assert from "node:assert/strict";
 import { TextDecoder, TextEncoder } from "node:util";
@@ -524,69 +525,101 @@ test("waitFor: rejects with timed_out ApiError after the timeout", async () => {
   });
 });
 
-test("followJob: with auth configured it polls (no WebSocket) and reports transport", async () => {
-  const statuses: JobStatus[] = [
-    { status: "running" },
-    { status: "completed", result: SAMPLE_RESULT },
-  ];
-  let calls = 0;
-  const { client } = makeClient(() => jsonResponse(statuses[Math.min(calls++, statuses.length - 1)]), {
-    kind: "api-key",
-    credential: "secret-key",
-  });
-  const seen: JobStatus[] = [];
-  const transports: string[] = [];
-  await new Promise<void>((resolve) => {
-    client.followJob(
-      JOB_ID,
-      {
-        onStatus: (s) => {
-          seen.push(s);
-          if (s.status === "completed") resolve();
+test("followJob: with auth configured it uses the WebSocket with ?token= and reports transport", async () => {
+  // Fake WebSocket: records the URL and delivers one terminal frame,
+  // like the real server stream. Restored afterwards so other tests
+  // see the real global WebSocket (or none).
+  const RealWebSocket = (globalThis as Record<string, unknown>).WebSocket;
+  class FakeWebSocket {
+    static lastUrl: string | null = null;
+    onmessage: ((event: { data: string }) => void) | null = null;
+    onerror: (() => void) | null = null;
+    onclose: (() => void) | null = null;
+    constructor(url: string) {
+      FakeWebSocket.lastUrl = url;
+      queueMicrotask(() => {
+        this.onmessage?.({ data: JSON.stringify({ status: "completed", result: SAMPLE_RESULT }) });
+      });
+    }
+    close(): void {
+      /* no-op */
+    }
+  }
+  (globalThis as Record<string, unknown>).WebSocket = FakeWebSocket;
+  try {
+    const { client } = makeClient(() => jsonResponse({ status: "completed", result: SAMPLE_RESULT }), {
+      kind: "api-key",
+      credential: "secret-key",
+    });
+    const seen: JobStatus[] = [];
+    const transports: string[] = [];
+    await new Promise<void>((resolve) => {
+      client.followJob(
+        JOB_ID,
+        {
+          onStatus: (s) => {
+            seen.push(s);
+            if (s.status === "completed") resolve();
+          },
+          onError: () => undefined,
+          onTransport: (t) => transports.push(t),
         },
-        onError: () => undefined,
-        onTransport: (t) => transports.push(t),
-      },
-      { pollIntervalMs: 5 },
-    );
-  });
-  assert.deepEqual(transports, ["polling"]);
-  assert.equal(seen.length, 2);
-  assert.equal(seen[0]?.status, "running");
-  assert.equal(seen[1]?.status, "completed");
+        { pollIntervalMs: 5 },
+      );
+    });
+    assert.deepEqual(transports, ["websocket"]);
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0]?.status, "completed");
+    assert.ok(FakeWebSocket.lastUrl?.includes(`id=${JOB_ID}`));
+    assert.ok(FakeWebSocket.lastUrl?.includes("token=secret-key"));
+  } finally {
+    (globalThis as Record<string, unknown>).WebSocket = RealWebSocket;
+  }
 });
 
 test("followJob: a 404 while polling finishes as failed 'execution not found'", async () => {
-  // Auth configured so followJob polls immediately (no WS retry delays).
-  const { client } = makeClient(() => textResponse("execution not found", 404), {
-    kind: "api-key",
-    credential: "secret-key",
-  });
-  const finalStatus = await new Promise<JobStatus>((resolve) => {
-    client.followJob(
-      JOB_ID,
-      {
-        onStatus: (s) => {
-          if (s.status !== "running") resolve(s);
+  // No global WebSocket in this test, so followJob polls immediately
+  // (no WS retry delays). Restored afterwards.
+  const RealWebSocket = (globalThis as Record<string, unknown>).WebSocket;
+  (globalThis as Record<string, unknown>).WebSocket = undefined;
+  try {
+    const { client } = makeClient(() => textResponse("execution not found", 404), {
+      kind: "api-key",
+      credential: "secret-key",
+    });
+    const finalStatus = await new Promise<JobStatus>((resolve) => {
+      client.followJob(
+        JOB_ID,
+        {
+          onStatus: (s) => {
+            if (s.status !== "running") resolve(s);
+          },
+          onError: () => undefined,
         },
-        onError: () => undefined,
-      },
-      { pollIntervalMs: 5 },
-    );
-  });
-  assert.equal(finalStatus.status, "failed");
-  if (finalStatus.status === "failed") assert.equal(finalStatus.error, "execution not found");
+        { pollIntervalMs: 5 },
+      );
+    });
+    assert.equal(finalStatus.status, "failed");
+    if (finalStatus.status === "failed") assert.equal(finalStatus.error, "execution not found");
+  } finally {
+    (globalThis as Record<string, unknown>).WebSocket = RealWebSocket;
+  }
 });
 
 // -- streamUrl / terminal states ------------------------------------------------------
 
-test("streamUrl: http->ws, https->wss, with ?id=", () => {
+test("streamUrl: http->ws, https->wss, with ?id= (and ?token= when auth is configured)", () => {
   const http = new CortexEnvClient("http://127.0.0.1:8080", null);
   assert.equal(http.streamUrl(JOB_ID), `ws://127.0.0.1:8080/v1/stream?id=${JOB_ID}`);
   const https = new CortexEnvClient("https://example.test:8443/", null);
   assert.equal(https.streamUrl(JOB_ID), `wss://example.test:8443/v1/stream?id=${JOB_ID}`);
   const def = new CortexEnvClient("", null);
   assert.equal(def.streamUrl(JOB_ID), `ws://127.0.0.1:8080/v1/stream?id=${JOB_ID}`);
+  const authed = new CortexEnvClient("http://127.0.0.1:8080", { kind: "api-key", credential: "secret-key" });
+  assert.equal(
+    authed.streamUrl(JOB_ID),
+    `ws://127.0.0.1:8080/v1/stream?id=${JOB_ID}&token=secret-key`,
+  );
 });
 
 test("isTerminalState: completed/failed/timed_out/cancelled/expired are terminal", () => {

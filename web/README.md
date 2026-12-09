@@ -45,19 +45,26 @@ cannot call it. Two supported shapes:
   exposed by the API; role-gated features (metrics, audit) are attempted
   and degrade to a plain-language note on 403.
 - **Organisation / project** — session labels picked at sign-in. The
-  server derives the real organisation from the credential, and the API
-  has no project model yet (Phase 6 partial), so these are local labels
-  until the backend adds org/project endpoints.
+  server derives the real organisation from the credential, and the
+  API has a project model since Phase 16 (`GET/POST /v1/projects`,
+  member management, per-project daily execution + storage quotas,
+  `GET /v1/projects/:id/quota` — see `docs/projects.md`); the web UI
+  does not yet call the project endpoints, so the picker is still
+  local labels until it is wired up.
 - **Workspace + upload** — CSV/JSON/Parquet, max 10 MB each (the server
   artifact cap), validated client-side (CSV/JSON parse, Parquet `PAR1`
   magic bytes). Files stay in memory in this tab.
 - **Ask about your data** — the chat composes editable Python from your
   question using the dataset's real columns. This is **template-based**:
-  there is no live AI-agent endpoint on the server (the ReAct loop is a
-  library, not an HTTP endpoint; the guardrails library is
-  `sandbox-agent`). Review the code before running it. Generated code is stdlib-only — no
-  pandas/numpy is assumed, because the runtime has no allowlisted
-  package profile yet.
+  the server does have a live agent endpoint now (`POST
+  /v1/agent/sessions/:id/run`, Phase 15 — see
+  `docs/agent-sessions.md`), but the web chat is not wired to it yet
+  and still composes from templates (the guardrails library is
+  `sandbox-agent`). Review the code before running it. Generated code
+  may use the allowlisted data packages (pandas, polars, numpy,
+  matplotlib, scipy — Phase 15 Python environment template,
+  `docs/python-environment.md`; the operator installs them into the
+  image, stdlib-only otherwise).
 - **How data reaches a run** — the v1 contract has no dataset
   upload/mount endpoint, so small CSV/JSON files (≤ 256 KiB) are
   embedded base64 in the generated code, which writes the file into the
@@ -70,10 +77,12 @@ cannot call it. Two supported shapes:
 - **Live console** — WebSocket `/v1/stream` with polling fallback
   (1 s `GET /v1/executions/:id`). Two honest limits: the server stream
   sends job-status snapshots only, not incremental stdout/stderr, so
-  output appears when the run finishes; and a browser WebSocket cannot
-  send auth headers, so on an auth-configured server the stream is
-  rejected (401) and the app polls instead. Live streaming with auth
-  needs a backend WS auth mechanism (query token or cookie).
+  output appears when the run finishes; and the client authenticates
+  the socket with a `?token=<redacted> query parameter (Phase 18 — the
+  server validates it through the same API-key/JWT path as header
+  auth and never logs it), with reconnect (up to 4 attempts) and
+  polling fallback when the upgrade is still rejected. Live streaming
+  with auth is browser-tested (`tests/e2e/stream.spec.ts`).
 - **Results** — stdout/stderr, CSV/JSON tables found in stdout,
   artifacts rendered by media type (image/SVG inline, HTML in a
   sandboxed iframe, PDF embedded, text preview, everything downloadable
@@ -107,28 +116,31 @@ cannot call it. Two supported shapes:
 - Visual/accessibility review in a real browser is still open (the
   static pass + in-browser checks in `tests/e2e/a11y.spec.ts` cover
   metadata, labels, `lang` switching and 390 px overflow only).
-- Parquet analysis, live stdout streaming, WS auth, and org/project
-  endpoints all need backend work (see Phase 9 / later phases).
-- The E2E suite runs against the prebuilt debug API binary (the
-  working tree did not compile when the tests were written); re-run
-  after the next `cargo build`. The suite also exposed a server bug:
-  the global rate limiter is effectively burst 20, 1 req / 10 s (see
-  `docs/frontend-e2e.md`).
+- Parquet analysis and live incremental stdout streaming still need
+  backend work; WS auth and the org/project endpoints are done
+  (Phase 18 / Phase 16) — the web UI just does not call the project
+  endpoints yet.
+- The E2E suite runs against the debug API binary built from the
+  current working tree (`../target/debug/cortexenv-server`, started
+  by Playwright per invocation). The suite used to expose a server
+  bug — the global rate limiter was effectively burst 20, 1 req /
+  10 s — fixed in Phase 17 (real 10 req/s now); see
+  `docs/frontend-e2e.md`.
 
 ## Tests
 
-`npm test` — 62 Vitest unit tests in 7 files, all passing: the API
-client (headers, error mapping, request shape), CSV/JSON/Parquet
-validation, the NL→Python composer, i18n completeness (every EN key
-exists in MM), session storage rules, metrics parsing, and
-result-table extraction. `npm run build` typechecks and builds into
-`web/dist`.
+`npm test` — 63 Vitest unit tests in 7 files, all passing: the API
+client (headers, error mapping, request shape, `streamUrl` token),
+CSV/JSON/Parquet validation, the NL→Python composer, i18n
+completeness (every EN key exists in MM), session storage rules,
+metrics parsing, and result-table extraction. `npm run build`
+typechecks and builds into `web/dist`.
 
-`npm run test:e2e` — Playwright end-to-end tests against a live local
-API server + the built frontend (see `docs/frontend-e2e.md` for the
-full design and the rate-limit caveats): browser UI specs (login,
-run, history, usage, a11y) in `tests/e2e/*.spec.ts` under the
-`chromium` project, plus HTTP-level specs (`tests/e2e/api.spec.ts`,
-project `api`) that run with no browser at all. Shortcuts:
-`npm run test:e2e:api` (API level only), `npm run test:e2e:ui`
-(browser level only, single invocation).
+`npm run test:e2e` — 39 Playwright end-to-end tests, all passing,
+against a live local API server + the built frontend (see
+`docs/frontend-e2e.md`): browser UI specs (login 6, run 5, history 4,
+usage 2, a11y 7, upload 3, live WS stream + reconnect 2) in
+`tests/e2e/*.spec.ts` under the `chromium` project, plus HTTP-level
+specs (`tests/e2e/api.spec.ts`, project `api`, 10 tests) that run with
+no browser at all. Shortcuts: `npm run test:e2e:api` (API level only),
+`npm run test:e2e:ui` (browser level only, single invocation).

@@ -36,10 +36,16 @@ SDK itself. See each SDK's README for install and usage.
   the server has a durable store; otherwise the manifest stays
   empty. (The OpenAPI doc used to claim non-empty artifact requests
   are rejected; that was wrong — validation accepts them.)
-- **Streaming:** there is no stream helper. `GET /v1/stream` sends
-  `JobStatus` JSON over WebSocket, and WebSocket upgrades cannot
-  carry auth headers from a browser, so both SDKs poll instead
-  (`wait_for`).
+- **Streaming:** `GET /v1/stream` sends `JobStatus` JSON over
+  WebSocket. A handshake cannot carry auth headers, so both SDKs
+  append the credential as a `?token=<redacted> query parameter on the
+  stream URL (`stream_url()` / `streamUrl()`, Phase 18), validated
+  server-side through the same API-key/JWT path as header auth and
+  never logged. The TypeScript SDK's `followJob()` uses the live
+  stream when a global `WebSocket` exists (with reconnect + polling
+  fallback); the Python SDK has no WebSocket client (`urllib`), so
+  it polls via `wait_for()` and leaves the live stream to the
+  caller's own WS client using `stream_url()`.
 
 ## The web client's role
 

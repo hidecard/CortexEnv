@@ -1544,6 +1544,19 @@ async fn authenticate(
     let exempt = matches!(request.uri().path(), "/health");
     let auth_configured =
         state.api_key.is_some() || state.jwt_secret.is_some() || !state.principals.is_empty();
+    // A browser WebSocket cannot send custom headers, so `GET
+    // /v1/stream` also accepts the credential as a `?token=` query
+    // parameter (Phase 18). It is validated through exactly the same
+    // API-key/JWT path as the header credentials below — no new auth
+    // scheme — and only on this route. The token value is never logged:
+    // the request logger records the path only (see
+    // `observability::request_log_path`), and the failure audit below
+    // records method + path only.
+    let query_token = if request.uri().path() == "/v1/stream" {
+        stream_query_token(request.uri())
+    } else {
+        None
+    };
     let principal = if exempt || !auth_configured {
         None
     } else {
@@ -1556,47 +1569,10 @@ async fn authenticate(
             .headers()
             .get("x-api-key")
             .and_then(|value| value.to_str().ok());
-        // Principals-file keys first (service accounts), then the static
-        // API key (administrator), then JWT.
-        let mut found: Option<Principal> = None;
-        for candidate in [bearer, header_key].into_iter().flatten() {
-            if let Some((_, principal)) = state
-                .principals
-                .iter()
-                .find(|(key, _)| key_matches(candidate, key))
-            {
-                found = Some(principal.clone());
-                break;
-            }
-        }
-        let found = match found {
-            Some(principal) => Some(principal),
-            None => {
-                let api_key_matches = state.api_key.as_ref().is_some_and(|expected| {
-                    [bearer, header_key]
-                        .into_iter()
-                        .flatten()
-                        .any(|candidate| key_matches(candidate, expected.as_str()))
-                });
-                if api_key_matches {
-                    Some(Principal::new(
-                        "api-key".into(),
-                        None,
-                        vec![Role::Administrator],
-                    ))
-                } else {
-                    bearer
-                        .and_then(|token| {
-                            state
-                                .jwt_secret
-                                .as_ref()
-                                .and_then(|secret| jwt_principal(token, secret))
-                        })
-                        .and_then(|result| result.ok())
-                }
-            }
-        };
-        found
+        // Header credentials win; the query token is the fallback for
+        // header-less WebSocket upgrades.
+        let bearer = bearer.or(query_token.as_deref());
+        principal_for_credentials(&state, bearer, header_key)
     };
 
     if auth_configured && !exempt && principal.is_none() {
@@ -1642,6 +1618,115 @@ async fn authenticate(
 
     request.extensions_mut().insert(principal);
     next.run(request).await
+}
+
+/// Validate one credential against every configured source, in order:
+/// principals-file keys (service accounts), then the static API key
+/// (administrator), then HS256 JWT. Shared by the header path and the
+/// `/v1/stream` query-token path in [`authenticate`] so both go through
+/// exactly the same validation.
+fn principal_for_credentials(
+    state: &AppState,
+    bearer: Option<&str>,
+    header_key: Option<&str>,
+) -> Option<Principal> {
+    // Principals-file keys first (service accounts), then the static
+    // API key (administrator), then JWT.
+    let mut found: Option<Principal> = None;
+    for candidate in [bearer, header_key].into_iter().flatten() {
+        if let Some((_, principal)) = state
+            .principals
+            .iter()
+            .find(|(key, _)| key_matches(candidate, key))
+        {
+            found = Some(principal.clone());
+            break;
+        }
+    }
+    match found {
+        Some(principal) => Some(principal),
+        None => {
+            let api_key_matches = state.api_key.as_ref().is_some_and(|expected| {
+                [bearer, header_key]
+                    .into_iter()
+                    .flatten()
+                    .any(|candidate| key_matches(candidate, expected.as_str()))
+            });
+            if api_key_matches {
+                Some(Principal::new(
+                    "api-key".into(),
+                    None,
+                    vec![Role::Administrator],
+                ))
+            } else {
+                bearer
+                    .and_then(|token| {
+                        state
+                            .jwt_secret
+                            .as_ref()
+                            .and_then(|secret| jwt_principal(token, secret))
+                    })
+                    .and_then(|result| result.ok())
+            }
+        }
+    }
+}
+
+/// Extract the `token` query parameter from a request URI, percent-decoded.
+/// Returns `None` when the parameter is absent or empty. The returned
+/// value is a credential: callers must never log it (see [`authenticate`]).
+fn stream_query_token(uri: &axum::http::Uri) -> Option<String> {
+    let query = uri.query()?;
+    for pair in query.split('&') {
+        let Some((key, value)) = pair.split_once('=') else {
+            continue;
+        };
+        if key != "token" {
+            continue;
+        }
+        let decoded = percent_decode(value);
+        return if decoded.is_empty() {
+            None
+        } else {
+            Some(decoded)
+        };
+    }
+    None
+}
+
+/// Minimal percent-decoding for a query value (`%XX` hex escapes and `+`
+/// as a space). Invalid escapes are passed through unchanged rather than
+/// failing the request — an undecodable token simply will not validate.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                match u8::from_str_radix(hex, 16) {
+                    Ok(byte) => {
+                        out.push(byte);
+                        i += 3;
+                    }
+                    Err(_) => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            byte => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Decode and validate a JWT into a principal. Fails closed on an unknown
@@ -3036,6 +3121,12 @@ async fn download_artifact(
 #[derive(Debug, Deserialize)]
 struct StreamQuery {
     id: Uuid,
+    /// Optional credential for browser WebSocket upgrades, which cannot
+    /// send custom headers (Phase 18). Validated by the `authenticate`
+    /// middleware through the same API-key/JWT path as header auth; the
+    /// handler itself never reads it, and it is never logged.
+    #[serde(default)]
+    token: Option<String>,
 }
 
 async fn stream(
@@ -3044,6 +3135,11 @@ async fn stream(
     State(state): State<AppState>,
     Extension(principal): Extension<Option<Principal>>,
 ) -> impl axum::response::IntoResponse {
+    // `query.token` is intentionally unused here: authentication already
+    // happened in the middleware, which set `principal` from the header
+    // credential or the query token. The field exists only so the query
+    // string parses (and so the token is never mistaken for a job id).
+    let _ = &query.token;
     let owner = principal.as_ref().map(|p| p.id.clone());
     if job_visible_to(&state, &query.id, principal.as_ref()).is_none() {
         return StatusCode::NOT_FOUND.into_response();
@@ -3747,6 +3843,139 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn stream_accepts_query_token_and_streams_job_status() {
+        // Phase 18: a browser WebSocket cannot send custom headers, so
+        // GET /v1/stream?id=...&token=<credential> must authenticate
+        // through the same API-key path as header auth, upgrade, and
+        // stream JobStatus frames until the job is terminal. An invalid
+        // token (or none) is rejected with the existing unauthenticated
+        // behaviour (401), and no audit detail may contain a token value.
+        use futures_util::StreamExt;
+        use tokio_tungstenite::connect_async;
+
+        let api_key = "test-api-key-123";
+        let (app, state) = router_with_auth_config_and_state(
+            Arc::new(Runtime::default()),
+            Some(api_key.into()),
+            None,
+            4,
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve_app = app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, serve_app).await;
+        });
+        let (status, id) =
+            submit_async_as(app.clone(), python_body("print('hello ws')"), api_key).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("async submit must return a job id");
+
+        // Valid query token: upgrade succeeds and frames stream until
+        // the job reaches a terminal status.
+        let url = format!("ws://{addr}/v1/stream?id={id}&token={api_key}");
+        let (mut ws, _) = connect_async(&url)
+            .await
+            .expect("valid ?token= must upgrade the WebSocket");
+        let mut terminal: Option<String> = None;
+        for _ in 0..200 {
+            let msg = tokio::time::timeout(Duration::from_secs(15), ws.next())
+                .await
+                .expect("stream must keep sending frames")
+                .expect("stream must not end before the terminal status")
+                .expect("stream frames must be readable");
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = msg {
+                let value: serde_json::Value =
+                    serde_json::from_str(&text).expect("stream frames are JobStatus JSON");
+                let status = value["status"].as_str().unwrap_or("").to_string();
+                if status == "completed" || status == "failed" {
+                    terminal = Some(status);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            terminal.as_deref(),
+            Some("completed"),
+            "stream must reach the terminal completed status"
+        );
+        let _ = ws.close(None).await;
+
+        // A header credential still upgrades too (the old path is kept).
+        let request = axum::http::Request::builder()
+            .uri(format!("ws://{addr}/v1/stream?id={id}"))
+            .header("host", addr.to_string())
+            .header("authorization", format!("Bearer {api_key}"))
+            .header("connection", "Upgrade")
+            .header("upgrade", "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .body(())
+            .unwrap();
+        let (mut ws, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("header auth must still upgrade the WebSocket");
+        let first = tokio::time::timeout(Duration::from_secs(15), ws.next())
+            .await
+            .expect("header-auth stream must send a frame")
+            .expect("header-auth stream must not end immediately")
+            .expect("header-auth stream frames must be readable");
+        assert!(
+            matches!(first, tokio_tungstenite::tungstenite::Message::Text(_)),
+            "header-auth stream must send a JobStatus text frame"
+        );
+        let _ = ws.close(None).await;
+
+        // Invalid token: the upgrade is rejected, 401 like any other
+        // unauthenticated request (existing convention, no new status).
+        let err = connect_async(format!("ws://{addr}/v1/stream?id={id}&token=wrong-token"))
+            .await
+            .expect_err("invalid ?token= must not upgrade");
+        assert!(
+            matches!(
+                &err,
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status() == StatusCode::UNAUTHORIZED
+            ),
+            "invalid token must fail the handshake with 401, got {err:?}"
+        );
+
+        // No credential at all: same 401 rejection.
+        let err = connect_async(format!("ws://{addr}/v1/stream?id={id}"))
+            .await
+            .expect_err("no credential must not upgrade");
+        assert!(
+            matches!(
+                &err,
+                tokio_tungstenite::tungstenite::Error::Http(response)
+                    if response.status() == StatusCode::UNAUTHORIZED
+            ),
+            "missing credential must fail the handshake with 401, got {err:?}"
+        );
+
+        // No audit detail recorded anywhere may contain a token value:
+        // the failure audit records method + path only, and the
+        // request logger records the path only.
+        let (events, _) = state.audit.read(100, None);
+        assert!(
+            !events.is_empty(),
+            "the rejected upgrades must have produced audit events"
+        );
+        for event in &events {
+            if let Some(detail) = &event.detail {
+                assert!(
+                    !detail.contains(api_key),
+                    "audit detail must not contain the valid token: {detail}"
+                );
+                assert!(
+                    !detail.contains("wrong-token"),
+                    "audit detail must not contain the invalid token: {detail}"
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -6155,6 +6384,107 @@ mod tests {
         )
         .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn project_membership_changes_are_audited() {
+        // Phase 18 (TODO 236): project membership is an authorization-
+        // policy change, and its mutation endpoints already record audit
+        // events (Phase 16 wired them); this test pins that the events
+        // actually land in the hash-chained log with the acting
+        // principal. Project create/delete are covered too — they were
+        // already audited as well, so nothing is duplicated here.
+        // There is still no general policy-change endpoint, so general
+        // policy-change events remain unaudited (see TODO 236).
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let operator = mint_jwt("op", &["operator"], secret);
+        let (app, state) = router_with_auth_config_and_state(
+            Arc::new(Runtime::default()),
+            None,
+            Some(secret.into()),
+            4,
+        );
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            Some(&operator),
+            Some(serde_json::json!({"name": "audited"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        let (status, _) = authed_request(
+            app.clone(),
+            "POST",
+            &format!("/v1/projects/{id}/members"),
+            Some(&operator),
+            Some(serde_json::json!({"principal": "jwt:alice", "role": "developer"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = authed_request(
+            app.clone(),
+            "DELETE",
+            &format!("/v1/projects/{id}/members/jwt:alice"),
+            Some(&operator),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = authed_request(
+            app.clone(),
+            "DELETE",
+            &format!("/v1/projects/{id}"),
+            Some(&operator),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        let (events, _) = state.audit.read(100, None);
+        assert!(state.audit.verify(), "audit hash chain must verify");
+        let find = |kind: &str| {
+            events
+                .iter()
+                .find(|event| event.event == kind)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing audit event {kind}; got {:?}",
+                        events.iter().map(|e| &e.event).collect::<Vec<_>>()
+                    )
+                })
+        };
+        for kind in [
+            crate::audit::kinds::PROJECT_CREATED,
+            crate::audit::kinds::PROJECT_MEMBER_ADDED,
+            crate::audit::kinds::PROJECT_MEMBER_REMOVED,
+            crate::audit::kinds::PROJECT_DELETED,
+        ] {
+            let event = find(kind);
+            assert_eq!(event.actor, "jwt:op", "acting principal must be recorded");
+            let detail = event.detail.as_deref().unwrap_or("");
+            assert!(
+                detail.contains(&id),
+                "{kind} detail must name the project: {detail}"
+            );
+        }
+        let added = find(crate::audit::kinds::PROJECT_MEMBER_ADDED);
+        assert!(
+            added.detail.as_deref().unwrap_or("").contains("jwt:alice"),
+            "member-added detail must name the member: {:?}",
+            added.detail
+        );
+        let removed = find(crate::audit::kinds::PROJECT_MEMBER_REMOVED);
+        assert!(
+            removed
+                .detail
+                .as_deref()
+                .unwrap_or("")
+                .contains("jwt:alice"),
+            "member-removed detail must name the member: {:?}",
+            removed.detail
+        );
     }
 
     #[tokio::test]
