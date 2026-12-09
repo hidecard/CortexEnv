@@ -9,12 +9,13 @@ mod cgroup;
 mod seccomp;
 mod supervisor;
 pub use cgroup::{detect_cgroup_v2, CgroupLimits, CgroupV2};
-pub use seccomp::SeccompProfile;
+pub use seccomp::{apply_seccomp_profile, SeccompProfile};
 pub use supervisor::{
     apply_child_isolation, apply_resource_limits, enter_user_namespace, harden_child,
     harden_child_detailed, prepare_mount_namespace, prepare_supervisor_mounts,
     prepare_supervisor_mounts_detailed, resource_limit_values, unshare_runtime_namespaces,
-    ChildIsolationConfig, SupervisorMounts, SUPERVISOR_FILE_SIZE_LIMIT_BYTES,
+    ChildIsolationConfig, SupervisorMounts, JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES,
+    SUPERVISOR_FILE_SIZE_LIMIT_BYTES,
 };
 
 use crate::ExecutionWorkspace;

@@ -43,10 +43,10 @@ paths:
             schema: { $ref: '#/components/schemas/ExecutionRequestV1' }
       responses:
         '200':
-          description: Completed execution or timeout result.
+          description: Completed execution or timeout result. The sync route returns the bare ExecutionResult (not the ExecutionResultV1 envelope).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ExecutionResultV1' }
+              schema: { $ref: '#/components/schemas/ExecutionResult' }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '429': { $ref: '#/components/responses/RateLimited' }
@@ -62,10 +62,10 @@ paths:
             schema: { $ref: '#/components/schemas/ExecutionRequestV1' }
       responses:
         '202':
-          description: Job accepted.
+          description: Job accepted. The response body is the bare job UUID as JSON (not an AsyncAccepted object).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/AsyncAccepted' }
+              schema: { type: string, format: uuid }
         '400': { $ref: '#/components/responses/InvalidRequest' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '409': { $ref: '#/components/responses/Conflict' }
@@ -162,7 +162,7 @@ components:
         artifacts:
           type: array
           items: { $ref: '#/components/schemas/ArtifactRequest' }
-          description: Non-empty artifact requests are rejected until artifact I/O is implemented.
+          description: Workspace files to collect (at most 16, relative paths, type/subtype media types); collected only when the server has a durable store, otherwise the manifest stays empty.
         target: { type: string, enum: [local, remote], default: local }
     ResourceLimits:
       type: object
@@ -192,8 +192,24 @@ components:
         media_type: { type: string }
         size_bytes: { type: integer, minimum: 0 }
         sha256: { type: string, pattern: '^[a-f0-9]{64}$' }
+    ExecutionResult:
+      type: object
+      description: What POST /v1/execute actually returns (bare result, no envelope).
+      required: [id, exit_code, stdout, stderr, timed_out, duration_ms, completed_at, artifacts]
+      properties:
+        id: { type: string, format: uuid }
+        exit_code: { type: [integer, 'null'] }
+        stdout: { type: string }
+        stderr: { type: string }
+        timed_out: { type: boolean }
+        duration_ms: { type: integer, minimum: 0 }
+        completed_at: { type: string, format: date-time }
+        artifacts:
+          type: array
+          items: { $ref: '#/components/schemas/ArtifactManifestEntry' }
     ExecutionResultV1:
       type: object
+      description: Envelope shape used inside async job records (GET /v1/executions/:id returns a JobStatus, not this envelope directly).
       required: [schema_version, state, artifacts]
       properties:
         schema_version: { type: string, const: v1 }

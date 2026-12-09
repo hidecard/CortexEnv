@@ -311,4 +311,59 @@ mod tests {
         request.target = ExecutionTarget::Remote;
         assert!(request.validate().is_err());
     }
+
+    /// Deterministic xorshift64* PRNG (fixed seed, no extra dependency)
+    /// for the fuzz tests below. The inputs are reproducible: the same
+    /// seed always generates the same stream, so a failure can be
+    /// replayed exactly.
+    fn next_random(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Seeded fuzz test: random bytes and single-byte mutations of a
+    /// valid request must never panic the contract parser or validator.
+    /// A parse is either rejected or accepted-then-validated; a panic
+    /// (including an arithmetic or slicing panic inside validation)
+    /// fails the test. This is a deterministic stand-in for a
+    /// cargo-fuzz harness (nightly is not available in this VM).
+    #[test]
+    fn fuzz_random_bytes_and_mutated_requests_never_panic() {
+        let mut state = 0xC0FF_EE12_3456_789A_u64;
+        let valid = serde_json::to_vec(&ExecutionRequestV1::from(ExecutionRequest {
+            id: Uuid::new_v4(),
+            language: Language::Python,
+            code: "print(1)".into(),
+            limits: ResourceLimits::default(),
+            network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
+        }))
+        .unwrap();
+        for iteration in 0..256 {
+            let bytes: Vec<u8> = if iteration % 2 == 0 {
+                // Pure random bytes (0..=256 bytes).
+                let len = (next_random(&mut state) % 257) as usize;
+                (0..len).map(|_| next_random(&mut state) as u8).collect()
+            } else {
+                // A valid request with a few bytes mutated.
+                let mut mutated = valid.clone();
+                for _ in 0..4 {
+                    let at = (next_random(&mut state) as usize) % mutated.len();
+                    mutated[at] = next_random(&mut state) as u8;
+                }
+                mutated
+            };
+            if let Ok(request) = serde_json::from_slice::<ExecutionRequestV1>(&bytes) {
+                // Either validation step may accept or reject; neither
+                // may panic, and a request that validates must convert.
+                if request.validate().is_ok() {
+                    assert!(request.into_execution_request().is_ok());
+                }
+            }
+        }
+    }
 }

@@ -6,10 +6,11 @@
 //! parent supervision remain separate required controls.
 //!
 //! The allowlists are deliberately conservative. The Python profile is
-//! wired into the native child supervisor, and the WASM profile is wired
-//! into the same supervisor for the `cortexenv-wasm-helper` binary; the
-//! JavaScript profile is defined for the future out-of-process helper
-//! that runtime still needs, and is currently unused.
+//! wired into the native child supervisor, the WASM profile is wired
+//! into the same supervisor for the `cortexenv-wasm-helper` binary, and
+//! the JavaScript profile is wired into the same supervisor for the
+//! `cortexenv-js-helper` binary; all three profiles are installed by a
+//! launch path.
 //! Network syscalls (`socket`, `connect`, `bind`, `listen`, `accept`,
 //! `sendto`, `recvfrom`, …) are denied in every profile, so
 //! `NetworkPolicy::Deny` is enforced by the kernel, not just by convention.
@@ -23,11 +24,15 @@ use std::{collections::BTreeMap, convert::TryInto};
 /// Runtime-specific seccomp profile selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeccompProfile {
-    /// Allowlist for a future out-of-process WASM helper. Unused: WASM
-    /// still runs in-process in Wasmtime.
+    /// Allowlist for the out-of-process WASM helper
+    /// (`cortexenv-wasm-helper`): the base list plus thread creation,
+    /// which Wasmtime's threads and the helper's epoch-timer thread need.
+    /// `execve`/`fork` stay denied: the helper never execs or forks.
     Wasm,
-    /// Allowlist for a future out-of-process JavaScript helper. Unused:
-    /// JavaScript still runs in-process in `deno_core`.
+    /// Allowlist for the out-of-process JavaScript helper
+    /// (`cortexenv-js-helper`): the base list plus thread creation, which
+    /// V8's background threads and the helper's deadline-timer thread
+    /// need. `execve`/`fork` stay denied: the helper never execs or forks.
     JavaScript,
     /// Allowlist for the Python child supervisor. This is the only profile
     /// installed by a launch path.
@@ -39,7 +44,7 @@ pub enum SeccompProfile {
 /// The caller must first set `PR_SET_NO_NEW_PRIVS` and must be a dedicated,
 /// single-threaded child that has not loaded user code. `seccompiler::apply_filter`
 /// applies this filter to the current thread; future threads inherit it.
-pub(super) fn apply_seccomp_profile(profile: SeccompProfile) -> Result<(), SandboxError> {
+pub fn apply_seccomp_profile(profile: SeccompProfile) -> Result<(), SandboxError> {
     install_allowlist(&profile_allowlist(profile))
 }
 
@@ -235,19 +240,28 @@ fn base_allowlist() -> &'static [i64] {
 /// The guest cannot issue syscalls at all — only the helper binary can
 /// spawn a thread — and the PID namespace plus `RLIMIT_NPROC` still bound
 /// process creation. `execve`/`fork` stay denied: the helper never execs
-/// or forks. JavaScript keeps the base list until its own helper lands
-/// (it will need the same thread-creation addition). Python adds the
-/// process-spawning syscalls.
+/// or forks. JavaScript adds the same thread-creation syscalls: the
+/// `cortexenv-js-helper` runs `deno_core` in-process and V8 spawns
+/// background threads (GC, optimizer) via `clone`, plus the helper's own
+/// deadline-timer thread. Python adds the process-spawning syscalls.
 fn profile_allowlist(profile: SeccompProfile) -> Vec<i64> {
     match profile {
         SeccompProfile::Wasm => wasm_allowlist(),
-        SeccompProfile::JavaScript => base_allowlist().to_vec(),
+        SeccompProfile::JavaScript => javascript_allowlist(),
         SeccompProfile::Python => python_allowlist(),
     }
 }
 
 /// The WASM profile is the base allowlist plus thread creation.
 fn wasm_allowlist() -> Vec<i64> {
+    let mut allowed = base_allowlist().to_vec();
+    allowed.extend_from_slice(&[libc::SYS_clone, libc::SYS_clone3]);
+    allowed
+}
+
+/// The JavaScript profile is the base allowlist plus thread creation
+/// (same shape as WASM: V8 background threads + the deadline timer).
+fn javascript_allowlist() -> Vec<i64> {
     let mut allowed = base_allowlist().to_vec();
     allowed.extend_from_slice(&[libc::SYS_clone, libc::SYS_clone3]);
     allowed
@@ -327,6 +341,14 @@ mod tests {
         assert!(wasm.contains(&libc::SYS_clone3));
         assert!(!wasm.contains(&libc::SYS_execve));
         assert!(!wasm.contains(&libc::SYS_fork));
+        // The JavaScript helper needs the same thread creation (V8
+        // background threads + deadline-timer thread), but never execs
+        // or forks.
+        let javascript = javascript_allowlist();
+        assert!(javascript.contains(&libc::SYS_clone));
+        assert!(javascript.contains(&libc::SYS_clone3));
+        assert!(!javascript.contains(&libc::SYS_execve));
+        assert!(!javascript.contains(&libc::SYS_fork));
     }
 
     #[test]

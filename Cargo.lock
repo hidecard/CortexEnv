@@ -3226,6 +3226,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "sandbox-js-helper"
+version = "0.1.0"
+dependencies = [
+ "deno_core",
+ "sandbox-core",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "sandbox-mcp"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "sandbox-runtime"
 version = "0.1.0"
 dependencies = [
@@ -3261,6 +3283,7 @@ dependencies = [
 name = "sandbox-wasm-helper"
 version = "0.1.0"
 dependencies = [
+ "sandbox-core",
  "serde",
  "serde_json",
  "wasmtime",

@@ -2,14 +2,14 @@
 
 **CortexEnv** is a Rust workspace for building an observable execution environment for AI-generated and user-submitted code. Requests are validated first, resource policies are explicit, and language runtimes are exposed through focused adapters. Operating-system isolation is still under development; do not use the current runtimes as a hostile-code security boundary.
 
-> **Current status:** WASM, JavaScript, and Python execution adapters are available, along with per-request Wasmtime guest-memory limits, bounded API admission and in-memory job history, request IDs, API-key/JWT authentication, in-memory per-principal request/concurrency quotas, principal-scoped async job results, Prometheus-compatible metrics, a provider-neutral chat-model interface with an OpenAI-compatible client, a bounded ReAct code-execution loop, and the CLI smoke test. JavaScript runs in `deno_core`; Python runs as a child process with process-group cleanup on supported Linux targets. Setting `CORTEXENV_ENABLE_LINUX_SANDBOX=true` opts Python into a partial bubblewrap namespace path; `CORTEXENV_CGROUP_ROOT` separately opts it into delegated cgroup v2 CPU/memory/swap/process limits, attaching the launcher before its source is released. Durable storage, warm workers, stateful sessions, OpenTelemetry export, and the additional language/domain adapters remain pending. Real runtime-specific seccomp, complete supervisor integration, filesystem policy, JavaScript/WASM isolation, and production deployment verification remain incomplete. Do not treat this as a hostile-code security boundary.
-**Recent security progress:** authenticated async jobs are owned by their submitting principal. Status polling, WebSocket streaming, and cross-principal ID collisions do not disclose another principal's job; the static API key intentionally represents one shared principal. These ownership and quota records are in memory only and are lost on restart.
+> **Current status:** WASM, JavaScript, and Python execution adapters are available (Wasmtime 51, `deno_core`, child-process Python), with per-request guest-memory limits, bounded API admission, durable file-backed async jobs, request IDs, API-key/JWT authentication, roles (User/Developer/Operator/Administrator) with hash-chained audit JSONL, per-principal request/concurrency quotas, Prometheus-compatible metrics, a provider-neutral chat-model interface with an OpenAI-compatible client, a bounded ReAct code-execution loop, Python and TypeScript SDKs, an MCP stdio server, and the CLI smoke test. On Linux, all three runtimes run behind the real child supervisor (`cortexenv-supervisor`) when `CORTEXENV_ENABLE_LINUX_SANDBOX=true`: fresh user/mount/PID/network/UTS/IPC namespaces, a pivot_root minimal rootfs (fail-closed in restricted mode), and runtime-specific seccomp allowlists built with `seccompiler` 0.5; WASM and JavaScript run in out-of-process helpers (`cortexenv-wasm-helper`, `cortexenv-js-helper`). The web frontend (`web/`, Vite+TypeScript) and the trusted-pilot gate (7 gates) are in place. **External beta is NOT passed.** The remaining blockers are an independent security review, cgroup kernel evidence from a disposable VM, image-scan evidence (awaiting the first CI run), and staging-host verification. Do not treat this as a hostile-code security boundary.
+**Recent security progress:** authenticated async jobs are owned by their submitting principal. Status polling, WebSocket streaming, and cross-principal ID collisions do not disclose another principal's job; the static API key intentionally represents one shared principal. Job records are durable (file-backed store) and survive restart; the per-principal request-rate buckets and execution quotas are still process-local and reset on restart.
 
 **Product scope and security boundary:** the v0.1 Private Analyst personas, supported/unsupported workloads, top workflows, threat model, security modes, data retention policy, decision-record template, and MVP acceptance criteria are documented in [`docs/product-scope-and-threat-model.md`](docs/product-scope-and-threat-model.md). This document is the product boundary; it does not claim that incomplete isolation controls are production-ready.
 
-**API contract:** the versioned v1 request/result types live in `sandbox-common::contract`; the frozen route description is [`docs/openapi-v1.yaml`](docs/openapi-v1.yaml), and compatibility/deprecation rules are in [`docs/api-compatibility.md`](docs/api-compatibility.md). The local adapter rejects runtime pins, custom entrypoints, workspace bindings, artifact requests, and remote targets rather than silently ignoring unsupported fields; v1-only fields also require an explicit `schema_version: "v1"`.
+**API contract:** the versioned v1 request/result types live in `sandbox-common::contract`; the frozen route description is [`docs/openapi-v1.yaml`](docs/openapi-v1.yaml), and compatibility/deprecation rules are in [`docs/api-compatibility.md`](docs/api-compatibility.md). The local adapter rejects runtime pins, custom entrypoints, workspace bindings, and remote targets rather than silently ignoring unsupported fields; artifact requests (up to 16, path/media-type validated) are accepted. v1-only fields also require an explicit `schema_version: "v1"`.
 
-**Isolation progress:** Linux now has a fail-closed pre-spawn admission coordinator in `sandbox-core`. It validates the request, creates a private per-execution workspace, prepares a cgroup v2 before source may be released to a child, and exposes attach/kill lifecycle operations plus a `ChildLaunchPermit` that cannot be issued before child attachment. The dedicated child supervisor (`cortexenv-supervisor`, `crates/sandbox-supervisor`) forks a child into fresh user/mount/PID/network/UTS/IPC namespaces, the parent writes the child's id maps and attaches it to its cgroup before exec, and the grandchild (PID 1 in the new PID namespace) hardens itself with private tmpfs mounts, a minimal `/dev`, a masked `/proc`, a read-only `/usr`, the full rlimit set, `PR_SET_NO_NEW_PRIVS`, capability drop, and a runtime-specific seccomp allowlist built with upstream `seccompiler` 0.5 (every syscall not listed is denied with `EPERM`). The Python profile is the only one wired into a launch path. Complete filesystem policy (pivot_root to a minimal rootfs), WASM/JavaScript supervision, and deployment guarantees remain uncertified.
+**Isolation progress:** Linux now has a fail-closed pre-spawn admission coordinator in `sandbox-core`. It validates the request, creates a private per-execution workspace, prepares a cgroup v2 before source may be released to a child, and exposes attach/kill lifecycle operations plus a `ChildLaunchPermit` that cannot be issued before child attachment. The dedicated child supervisor (`cortexenv-supervisor`, `crates/sandbox-supervisor`) forks a child into fresh user/mount/PID/network/UTS/IPC namespaces, the parent writes the child's id maps and attaches it to its cgroup before exec, and the grandchild (PID 1 in the new PID namespace) hardens itself with private tmpfs mounts, a minimal `/dev`, a masked `/proc`, a read-only `/usr`, the full rlimit set, `PR_SET_NO_NEW_PRIVS`, capability drop, and a runtime-specific seccomp allowlist built with upstream `seccompiler` 0.5 (every syscall not listed is denied with `EPERM`). All three runtime profiles (Python, WASM, JavaScript) are wired into the supervised launch path: WASM and JavaScript run in out-of-process helpers behind the supervisor, and the supervisor pivots every runtime into a minimal rootfs. Deployment guarantees remain uncertified — see the external-beta blockers in the status note above.
 
 The control-by-control implementation/evidence boundary is recorded in [`docs/security-evidence-matrix.md`](docs/security-evidence-matrix.md). Simulated cgroup file tests are intentionally not presented as proof of kernel-enforced hostile-code isolation.
 
@@ -19,13 +19,13 @@ The Linux child hardening primitive now maps the launching identity into a fresh
 
 **Recent WASM memory hardening:** Each Wasmtime store now enforces the request's `memory_bytes` limit on linear memory, permits only one instance and one linear memory, and traps when `memory.grow` exceeds the limit. This is a guest-memory bound, not a cap on total process, compiler, or host memory.
 
-**Recent process supervision progress:** On Linux targets with `waitid(WNOWAIT)` support, Python runs in its own process group; timeout and leader exit trigger cleanup before the leader is reaped. If a delegated cgroup root is configured, the Python adapter uses the prepared admission lifecycle: it reserves workspace/cgroup resources, stops the launcher, attaches it, obtains a source-release permit, and uses the admission cgroup for descendant cleanup. The native supervisor path attaches its child to the cgroup itself before exec; complete UID/GID mapping evidence for every deployment and a full filesystem policy remain supervisor work.
+**Recent process supervision progress:** On Linux targets with `waitid(WNOWAIT)` support, Python runs in its own process group; timeout and leader exit trigger cleanup before the leader is reaped. If a delegated cgroup root is configured, the Python adapter uses the prepared admission lifecycle: it reserves workspace/cgroup resources, stops the launcher, attaches it, obtains a source-release permit, and uses the admission cgroup for descendant cleanup. The native supervisor path attaches its child to the cgroup itself before exec; complete UID/GID mapping evidence for every deployment remains open. The filesystem policy (pivot_root to a minimal rootfs) is implemented and fail-closed in restricted mode.
 
-**Recent Python supervisor progress:** When explicitly enabled, `CORTEXENV_ENABLE_LINUX_SANDBOX=true` runs Python behind the native `cortexenv-supervisor` helper with user, mount, PID, network, IPC, and UTS namespaces, a read-only `/usr`, private 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, rlimits, `no_new_privs`, dropped child capabilities, and the Python seccomp allowlist. Conditional tests check namespace identity, capability state, mount flags, tmpfs limits, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and separation from a host loopback listener. It is Python-only and does not make production-isolation claims.
+**Recent Python supervisor progress:** When explicitly enabled, `CORTEXENV_ENABLE_LINUX_SANDBOX=true` runs Python behind the native `cortexenv-supervisor` helper with user, mount, PID, network, IPC, and UTS namespaces, a read-only `/usr`, private 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, rlimits, `no_new_privs`, dropped child capabilities, and the Python seccomp allowlist. Conditional tests check namespace identity, capability state, mount flags, tmpfs limits, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and separation from a host loopback listener. The same supervised path now covers WASM and JavaScript too (out-of-process helpers behind the supervisor); it still does not make production-isolation claims.
 
 **Recent Linux resource-control progress:** `ResourceLimits.cpu_quota_millis` defaults to `1000` (one CPU core), accepts 100–64,000 milli-CPUs, and maps to cgroup v2 `cpu.max` with a 100 ms period. `CORTEXENV_CGROUP_ROOT` enables per-execution Python cgroups; missing controller files fail closed before Python source runs. The variable must point to a writable delegated cgroup v2 subtree with the required controllers enabled.
 
-**Next roadmap priorities:** finish and wire a fail-closed child supervisor, build and validate runtime-specific seccomp profiles, and verify all controls in the supported disposable deployment environment. Then continue durable/distributed quota accounting, OpenTelemetry export, stateful agent sessions, and end-to-end self-healing coverage. A warm worker pool also remains on the TODO roadmap.
+**Next roadmap priorities:** clear the external-beta blockers — independent security review, cgroup kernel evidence from a disposable VM, image-scan evidence from CI, and staging-host verification. Then continue durable/distributed quota accounting, OpenTelemetry export, stateful agent sessions, and end-to-end self-healing coverage. A warm worker pool also remains on the TODO roadmap.
 
 Repository: <https://github.com/hidecard/CortexEnv>
 
@@ -60,9 +60,9 @@ flowchart LR
 
 1. A client creates an `ExecutionRequest` with a UUID, language, source/module payload, resource limits, and network policy.
 2. `sandbox-common` rejects empty or oversized code and validates timeout, CPU quota, memory, process, file-descriptor, and output ceilings.
-3. `sandbox-core` validates and records an explicit isolation plan. Python and WASM `network: deny` is enforced by a network namespace only when `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; otherwise host-level network isolation is not enforced. The namespace mode is partial and does not cover JavaScript.
+3. `sandbox-core` validates and records an explicit isolation plan. `network: deny` is enforced by a network namespace only when the supervisor is enabled (`CORTEXENV_ENABLE_LINUX_SANDBOX=true`); otherwise host-level network isolation is not enforced. The supervised path covers all three runtimes.
 4. `sandbox-runtime` dispatches to the selected runtime. WASM bytes are supplied as hexadecimal text; JavaScript and Python are supplied as source text.
-5. The runtime captures bounded output and returns a structured `ExecutionResult`. Wasmtime enforces guest linear-memory growth against `memory_bytes`; Python CPU, memory, swap, and process ceilings are applied only when `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree. The opt-in supervisor pivots Python and WASM into a minimal rootfs (read-only `/usr`, bounded private tmpfs locations) with the old host root detached; when the kernel refuses the pivot it warns and falls back to the previous layout instead of failing closed. Total process memory remains uncapped without cgroups. Seccomp and JavaScript isolation remain incomplete.
+5. The runtime captures bounded output and returns a structured `ExecutionResult`. Wasmtime enforces guest linear-memory growth against `memory_bytes`; Python CPU, memory, swap, and process ceilings are applied only when `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree. The opt-in supervisor pivots Python, WASM, and JavaScript into a minimal rootfs (read-only `/usr`, bounded private tmpfs locations) with the old host root detached; when the kernel refuses the pivot, restricted mode fails closed (exit 77) instead of falling back. Total process memory remains uncapped without cgroups. In-process (unsupervised) execution has no OS memory/process limits.
 6. The API or CLI serializes the result as JSON for the caller.
 
 ## Workspace layout
@@ -72,11 +72,38 @@ flowchart LR
 | `sandbox-common` | Shared request/result/configuration types, errors, language and network policy enums, and bounded resource validation. |
 | `sandbox-core` | Execution validation, tracing hook, fail-closed isolation plan, cgroup v2 CPU/memory/swap/PID controls, and per-execution temporary workspaces with traversal-safe path resolution. |
 | `sandbox-runtime` | Runtime dispatch for Wasmtime with per-store memory/deadline limits, `deno_core` JavaScript, and Python child execution with Linux process-group supervision plus the native supervisor (namespaces, seccomp allowlist) and cgroup v2 attachment. |
-| `sandbox-api` | Axum router and server with `GET /health`, synchronous `POST /v1/execute`, asynchronous `POST /v1/execute/async`, and `GET /v1/executions/:id`. |
+| `sandbox-api` | Axum router and server with `GET /health`, synchronous `POST /v1/execute`, asynchronous `POST /v1/execute/async`, job list/get/cancel/delete, artifact upload/download, audit, approvals, and WebSocket streaming (`GET /v1/stream`). |
 | `sandbox-agent` | Provider-neutral `ExecuteCode` and `ChatModel` traits, an OpenAI-compatible chat-completions client, and a bounded ReAct execution loop. |
 | `sandbox-cli` | Local command-line runner, distributed as the `cortexenv` executable. |
-| `sandbox-supervisor` | Dedicated per-execution Linux child supervisor (`cortexenv-supervisor` binary) for Python. |
+| `sandbox-supervisor` | Dedicated per-execution Linux child supervisor (`cortexenv-supervisor` binary) for Python, WASM, and JavaScript. |
+| `sandbox-wasm-helper` | Out-of-process WASM runner (`cortexenv-wasm-helper` binary) behind the supervisor. |
+| `sandbox-js-helper` | Out-of-process JavaScript runner (`cortexenv-js-helper` binary) behind the supervisor. |
+| `sandbox-mcp` | MCP stdio server (`cortexenv-mcp` binary) exposing the v1 API as tools. |
 | `CortexEnv` root crate | Workspace marker and project metadata. |
+
+## SDKs and MCP server
+
+Client libraries for the v1 API live under `sdks/` (see `docs/sdks.md`):
+
+- **Python** (`sdks/python/`, stdlib only): `pip install -e sdks/python`,
+  then `CortexEnvClient(base_url, api_key=…)`.
+- **TypeScript** (`sdks/typescript/`, zero runtime deps): see
+  `sdks/typescript/README.md`.
+
+Both expose `execute` / `execute_async` / `get_execution` /
+`list_executions` / `cancel` / `delete`, artifact upload/download,
+audit, and approvals, with typed errors and idempotency keys on async
+submit. Sync execute returns the bare `ExecutionResult`; async
+returns the bare job UUID — see `docs/sdks.md` for the exact wire
+facts (the OpenAPI doc used to disagree; it was corrected in
+Phase 13).
+
+The **MCP server** (`crates/sandbox-mcp/`, `docs/mcp.md`) exposes the
+same API as 13 tools over stdio:
+
+```sh
+CORTEXENV_BASE_URL=http://127.0.0.1:8080 CORTEXENV_API_KEY=… cargo run -p sandbox-mcp --bin cortexenv-mcp
+```
 
 ## Language-model client
 
@@ -113,8 +140,8 @@ The adapter returns plain assistant text. `ReActAgent` interprets strict JSON `e
 
 - Rust stable and Cargo
 - Python 3 is required only to execute Python requests; select a non-default interpreter with `CORTEXENV_PYTHON`
-- Bubblewrap is required only for opt-in Linux Python namespace mode; the host/container must allow unprivileged user namespaces
-- A Linux environment is recommended for the remaining child-supervisor/seccomp work
+- Bubblewrap is no longer used. Unprivileged user namespaces are required for the opt-in Linux supervisor path (`CORTEXENV_ENABLE_LINUX_SANDBOX=true`); the host/container must allow them.
+- A Linux environment is required for the supervisor/seccomp path; it is target-gated off on other platforms.
 - No system OpenSSL development package is required for the current HTTP client configuration; `reqwest` uses `rustls-tls`
 
 Install Rust if needed:
@@ -133,7 +160,16 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, and agent behavior. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
+Current results (this round, Linux VM): **249 passed, 0 failed, 1 ignored** across the workspace (`sandbox-api` 64, `sandbox-runtime` 57, `sandbox-agent` 51, `sandbox-core` 28, `sandbox-mcp` 16 unit + 1 integration, `sandbox-common` 14, `sandbox-supervisor` 8, `sandbox-js-helper` 5, `sandbox-wasm-helper` 5). The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, compile/startup/shutdown timeouts, and agent behavior. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
+
+Other suites:
+
+```bash
+cd web && npm test                 # 62 Vitest tests, all passing
+cd sdks/python && python3 -m unittest discover -s tests -v   # 31 tests: 30 pass, 1 skipped (live smoke)
+cd sdks/typescript && npm test     # 31 tests, all passing; npm run typecheck is clean
+bash scripts/pilot-gate.sh         # 7 gates for the trusted pilot (fmt, full suite, adversarial subset, backup/restore, audit-chain verify, web, restricted-mode run)
+```
 
 ## Docker usage
 
@@ -158,13 +194,13 @@ docker compose down
 
 #### Optional Python supervisor mode
 
-The runtime image includes the `cortexenv-supervisor` helper next to the server binary. On a Linux host/container that allows unprivileged user namespaces, enable the Python-only path explicitly:
+The runtime image includes the `cortexenv-supervisor` helper next to the server binary. On a Linux host/container that allows unprivileged user namespaces, enable the supervised path explicitly:
 
 ```bash
 CORTEXENV_ENABLE_LINUX_SANDBOX=true docker compose up --build
 ```
 
-Namespace setup failure stops execution; there is no unrestricted fallback. The mode creates user/mount/PID/network/IPC/UTS namespaces, remounts the sandbox root read-only, provides 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, and drops child capabilities. It does not install seccomp, does not expose the host workspace, and is not certified for hostile multi-tenant workloads. `CORTEXENV_CGROUP_ROOT` is a separate setting for delegated cgroup limits. Do not grant broad capabilities or host mounts to work around a failed namespace preflight.
+Namespace setup failure stops execution; there is no unrestricted fallback. The mode creates user/mount/PID/network/IPC/UTS namespaces, remounts the sandbox root read-only, provides 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, installs the runtime seccomp allowlist, and drops child capabilities. It does not expose the host workspace, and is not certified for hostile multi-tenant workloads. `CORTEXENV_CGROUP_ROOT` is a separate setting for delegated cgroup limits. Do not grant broad capabilities or host mounts to work around a failed namespace preflight.
 
 Run the same health smoke test used by CI after building the image:
 
@@ -239,9 +275,12 @@ cargo run -p sandbox-cli --bin cortexenv -- --file /tmp/empty.wasm.hex --timeout
 - `GET /health` returns `ok`.
 - `POST /v1/execute` accepts a JSON `ExecutionRequest` and returns an `ExecutionResult`, `400` for invalid input, `429` when the authenticated principal's execution quota is full, or `503` when all global execution slots are occupied.
 - `POST /v1/execute/async` validates the request, returns `202 Accepted` with the request UUID, and runs the job in the background; reusing your own ID returns `409`, IDs belonging to another authenticated principal return `404`, per-principal quota exhaustion returns `429`, and full global capacity returns `503`.
-- `GET /v1/executions/:id` returns `running`, `completed`, or `failed` status from the in-memory store; unknown IDs and jobs owned by another authenticated principal both return `404`, and authenticated-principal rate-limit hits return `429`.
+- `GET /v1/executions/:id` returns `running`, `completed`, or `failed` status from the durable job store (queued/starting/running read as `running`; timed-out, cancelled, and expired jobs read as `failed`); unknown IDs and jobs owned by another authenticated principal both return `404`, and authenticated-principal rate-limit hits return `429`.
+- `GET /v1/executions` lists the caller's jobs (cursor pagination); `POST /v1/executions/:id/cancel` cancels a job; `DELETE /v1/executions/:id` deletes a terminal job (may require an approved approval when `CORTEXENV_REQUIRE_DELETE_APPROVAL=true`).
+- `POST /v1/executions/:id/artifacts` uploads an artifact (Developer+); `GET /v1/artifacts/:sha256` downloads one.
+- `GET /v1/audit` lists audit events (Administrator); `GET/POST /v1/approvals` and `/v1/approvals/:id/approve|deny` manage destructive-action approvals.
 - `GET /v1/stream?id=<uuid>` upgrades to WebSocket and streams the caller's job status until it is `completed` or `failed`; unknown or other-principal jobs return `404` before the upgrade, and authenticated-principal rate-limit hits return `429`.
-- `GET /metrics` returns Prometheus text-format request, execution outcome, timeout, and duration counters.
+- `GET /metrics` returns Prometheus text-format request, execution outcome, timeout, and duration counters. It is public only when no auth is configured; with auth configured it requires Operator+.
 
 Every response includes an `x-request-id` UUID for correlation. Requests larger than 16 MiB are rejected before JSON parsing. A global governor rate limit allows 10 requests per second with a burst of 20. When authentication is enabled, every non-exempt request is also subject to an in-memory token bucket keyed by the validated JWT `sub` or the shared static API key: `CORTEXENV_PER_KEY_REQUESTS_PER_SECOND` defaults to `5`, and `CORTEXENV_PER_KEY_REQUEST_BURST` defaults to `10` (each accepts `1`–`10000`). Per-principal rate-limit responses include `Retry-After`. The per-principal bucket map is capped at 10,000 identities; request-triggered cleanup reclaims identities idle for 10 minutes, and unknown identities are temporarily rejected when the cap is full. These limits are process-local and reset on restart, so they are not durable or distributed quotas.
 
@@ -249,7 +288,7 @@ Execution is bounded globally by `CORTEXENV_MAX_CONCURRENT_EXECUTIONS` (default 
 
 Execution responses return actionable request-validation messages and sanitized runtime/server errors. Detailed runtime failures are recorded in server logs with the execution ID; host paths and internal engine diagnostics are not returned to clients.
 
-Completed async results are kept in a bounded in-memory history. `CORTEXENV_MAX_STORED_EXECUTIONS` sets the retained completed-job limit (default `1000`, accepted range `1`–`100000`); when full, the oldest completed result is evicted. Running jobs are never evicted.
+Completed async results are kept in the durable file-backed job store. `CORTEXENV_MAX_STORED_EXECUTIONS` sets the retained completed-job limit (default `1000`, accepted range `1`–`100000`); when full, the oldest completed result is evicted. Running jobs are never evicted.
 
 Set a non-blank `CORTEXENV_API_KEY` to protect execution routes with a static key, or a non-blank `CORTEXENV_JWT_SECRET` to enable JWT bearer authentication; empty/whitespace values are treated as unset. JWTs must use HS256, include a non-empty `sub` claim of at most 256 bytes and an unexpired `exp` claim, and the secret must be at least 32 bytes. If both settings are present, either valid credential is accepted. A configured but too-short JWT secret fails closed and rejects JWTs. `GET /health` remains public for container health checks. JWT quotas are keyed by the validated `sub`; the single configured static API key has its own shared quota identity. Clients can authenticate with either `Authorization: Bearer <key-or-token>` or `x-api-key: <static-key>`:
 
@@ -258,9 +297,9 @@ CORTEXENV_API_KEY=change-me cargo run -p sandbox-api --bin cortexenv-server
 curl -H 'Authorization: Bearer change-me' http://127.0.0.1:8080/v1/executions/<execution-id>
 ```
 
-Async jobs are associated with the authenticated principal that submitted them. JWT subjects can only retrieve or stream their own jobs; the shared static API key is one shared principal. Requests for another principal's job return `404` to avoid revealing whether the job exists. This ownership check and the concurrent execution/request-rate quotas are process-local and in-memory; they reset on restart and are not distributed or durable. Durable usage accounting and broader tenant isolation remain future hardening work.
+Async jobs are associated with the authenticated principal that submitted them. JWT subjects can only retrieve or stream their own jobs; the shared static API key is one shared principal. Requests for another principal's job return `404` to avoid revealing whether the job exists. Job ownership is durable (stored with the job record); the concurrent execution/request-rate quotas are still process-local and in-memory — they reset on restart and are not distributed or durable. Durable usage accounting and broader tenant isolation remain future hardening work.
 
-The `/metrics` endpoint is intentionally public for container and Prometheus scrapers, even when `CORTEXENV_API_KEY` is configured. It exports `cortexenv_api_requests_total`, execution outcome counters, and duration sum/count values. Keep the metrics port private or put it behind an authenticated reverse proxy when exposing the service outside a trusted network.
+The `/metrics` endpoint requires Operator+ when authentication is configured (public only without auth). It exports `cortexenv_api_requests_total`, execution outcome counters, and duration sum/count values. Keep the metrics port private or put it behind an authenticated reverse proxy when exposing the service outside a trusted network.
 
 For example, after receiving an ID from `/v1/execute/async`, connect with a WebSocket client:
 
@@ -371,30 +410,28 @@ To download the Windows executable from GitHub Actions, open the successful `Rus
 
 ## Security model and limitations
 
-CortexEnv intentionally does not claim to be a production hostile-code boundary yet. The current implementation provides policy types and validation, but the following controls still need to be implemented and tested before production use:
+CortexEnv intentionally does not claim to be a production hostile-code boundary yet. The following controls **are implemented** in the supervised path (`CORTEXENV_ENABLE_LINUX_SANDBOX=true`, restricted mode): PID, mount, network, UTS, IPC, and user namespaces; cgroup CPU, memory, process, and file-descriptor enforcement (when `CORTEXENV_CGROUP_ROOT` is configured); runtime seccomp allowlists and capability dropping; pivot_root filesystem isolation; process-tree supervision with OS-enforced kill/resource guarantees; per-key quotas and tenant isolation via roles and job ownership. What is still missing before production use:
+
+- independent security review
+- cgroup kernel evidence from a disposable VM (this VM has no cgroup controllers)
+- image-scan evidence from CI (Trivy step added; awaiting the first run)
+- staging-host verification, including the restricted-mode run on real deployment hardware
+- durable/distributed quota accounting (quotas are still process-local)
+- OpenTelemetry trace export
 
 The [security testing checklist](docs/security-testing.md) separates current automated checks from tests blocked on the child supervisor. It is a testing plan, not penetration-test certification.
 
-JavaScript runs in an in-process V8 isolate with a minimal console-only op set; the V8 deadline can terminate synchronous script execution, but OS memory/process limits are not enforced. Python runs as a direct child with isolated interpreter startup, a temporary working directory, cleared inherited environment, a deadline, and bounded captured output. It can still access files and network available to the service account and can spawn descendants that are not killed with the parent. Do not execute hostile or untrusted JavaScript/Python in the current implementation.
+JavaScript runs behind the out-of-process `cortexenv-js-helper` (a `deno_core` isolate in the helper process) when the Linux supervisor is enabled, and in an in-process V8 isolate with a minimal console-only op set otherwise; the V8 deadline can terminate synchronous script execution, but OS memory/process limits are not enforced in-process. WASM runs behind the out-of-process `cortexenv-wasm-helper` the same way. Python runs as a direct child with isolated interpreter startup, a temporary working directory, cleared inherited environment, a deadline, and bounded captured output when unsupervised; behind the supervisor it runs in namespaces with seccomp and a minimal rootfs. Unsupervised, Python can still access files and network available to the service account and can spawn descendants that are not killed with the parent. Do not execute hostile or untrusted code outside restricted mode.
 
-The runtime now has an explicit `CORTEXENV_SECURITY_MODE` gate. `trusted` (the backwards-compatible development default) permits the current adapters; `restricted`, `production`, and `hostile-code` fail closed during `Runtime::new` before the API listener can start, with an execute-time check as defense in depth. Production deployments must set `CORTEXENV_SECURITY_MODE=restricted` rather than relying on the development default.
+The runtime now has an explicit `CORTEXENV_SECURITY_MODE` gate. `trusted` (the backwards-compatible development default) permits the current adapters; `hostile-code` fails closed during `Runtime::new` before the API listener can start, while `restricted` and `production` start the service and gate execution per request (Python, WASM, and JavaScript only behind the child supervisor), with an execute-time check as defense in depth. Production deployments must set `CORTEXENV_SECURITY_MODE=restricted` rather than relying on the development default.
 
-- PID, mount, network, UTS, IPC, and user namespaces
-- cgroup CPU, memory, process, and file-descriptor enforcement
-- seccomp syscall filtering and capability dropping
-- full integration of temporary workspaces with each runtime, plus filesystem isolation
-- rootless operation and loopback-only network policy enforcement
-- process-tree supervision, OS-enforced kill/resource guarantees, and output backpressure
-- per-key quotas and tenant isolation
-- OpenTelemetry traces and production deployment hardening
-
-Never execute untrusted hostile code with elevated privileges using the current Phase 1 implementation. Treat the current `IsolationPlan` as a design boundary and validation layer, not as proof that the operating-system isolation controls are already active.
+Never execute untrusted hostile code with elevated privileges. Treat the current `IsolationPlan` as a design boundary and validation layer, not as proof that the operating-system isolation controls are already active on a given host — run the pilot gate and the disposable-VM evidence checks on the deployment host first.
 
 ## Development roadmap
 
 The authoritative roadmap is tracked in [`TODO.md`](TODO.md). It preserves completed repository work and adds the supplied five-phase plan: Phase 1 security and durable infrastructure; Phase 2 language adapters and toolchains; Phase 3 files, artifacts, stateful sessions, and GPU support; Phase 4 IoT/network controls and ARM64 edge builds; and Phase 5 long-running engineering and agricultural workloads.
 
-The next implementation gate is a real Linux child supervisor in `sandbox-core`. It must create the required namespaces, apply the existing cgroup limits before source execution, configure seccomp and capabilities, mount a minimal filesystem, supervise the complete child cgroup, and pass disposable-environment integration checks. The current `LinuxIsolationPlan` is only a fail-closed design/validation layer; it is not proof that those operating-system controls are active.
+The child-supervisor gate is done: the real Linux supervisor creates the required namespaces, applies cgroup limits before source execution, configures seccomp and capabilities, mounts a minimal filesystem via pivot_root, supervises the complete child cgroup, and is covered by conditional integration tests plus the pilot gate (G7). What remains is evidence, not the mechanism: independent security review, cgroup kernel evidence, image-scan evidence, and staging-host verification — the external-beta blockers listed in the status note above.
 
 The [Linux isolation boundary](docs/linux-isolation.md) documents the implemented cgroup v2 foundation, child-hardening gate, Python process supervision, required supervisor sequence, and explicit reasons the current runtimes must not receive hostile workloads. The [security testing checklist](docs/security-testing.md) distinguishes safe automated tests from checks that must run only inside a disposable VM.
 

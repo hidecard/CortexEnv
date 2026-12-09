@@ -20,6 +20,8 @@ members = [
     "crates/sandbox-cli",
     "crates/sandbox-supervisor",
     "crates/sandbox-wasm-helper",
+    "crates/sandbox-js-helper",
+    "crates/sandbox-mcp",
 ]
 resolver = "2"
 

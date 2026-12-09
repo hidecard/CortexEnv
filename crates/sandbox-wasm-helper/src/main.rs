@@ -3,8 +3,11 @@
 //! The API process never runs Wasmtime in-process for supervised
 //! executions. Instead it spawns `cortexenv-supervisor`, which forks the
 //! child into fresh namespaces, hardens it (mounts, rlimits,
-//! `no_new_privs`, capability drop, WASM seccomp allowlist), and execs
-//! this helper. The helper is deliberately small and single-purpose: it
+//! `no_new_privs`, capability drop), and execs this helper. This helper
+//! then installs its own WASM seccomp allowlist as the first thing in
+//! `main()`, before reading the request: the supervisor cannot install
+//! it before exec, because the WASM profile denies `execve` and the exec
+//! itself would fail. The helper is deliberately small and single-purpose: it
 //! reads one JSON request on stdin, runs one WASM module with an epoch
 //! deadline and a linear-memory limit, and writes one JSON result to
 //! stdout. It has no WASI, no filesystem access beyond stdin/stdout, and
@@ -207,6 +210,20 @@ fn hex_decode(hex: &str) -> Result<Vec<u8>, ()> {
 }
 
 fn main() {
+    // Install this helper's seccomp allowlist FIRST, before reading the
+    // request or touching the runtime. The supervisor cannot install it
+    // before exec: the WASM profile denies `execve`, so installing it
+    // first would make the exec itself fail (EPERM, supervisor exit
+    // 77). Installing here — right after exec, before any guest code
+    // runs — is the same filter the supervisor would have installed.
+    // A failure fails closed: never run a guest module unfiltered.
+    if let Err(error) =
+        sandbox_core::linux::apply_seccomp_profile(sandbox_core::linux::SeccompProfile::Wasm)
+    {
+        fail(&format!(
+            "could not install WASM seccomp profile: {error:?}"
+        ));
+    }
     let mut input = Vec::new();
     let mut stdin = std::io::stdin().lock();
     // Read stdin fully but bounded: a request larger than the cap is a

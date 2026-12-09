@@ -69,9 +69,20 @@ pub struct SupervisorArgs {
     pub file_descriptors: u64,
     /// Optional `cgroup.procs` file to attach the child to before exec.
     pub cgroup_procs: Option<PathBuf>,
-    /// Runtime-specific seccomp allowlist installed in the child before
-    /// exec. Defaults to the Python profile.
+    /// Runtime-specific seccomp allowlist. For the Python profile the
+    /// supervisor installs it in the child before exec (the profile
+    /// allows `execve`, which the exec needs). For the WASM/JavaScript
+    /// profiles the supervisor does NOT install it before exec — those
+    /// profiles deny `execve`, so installing them first would make the
+    /// exec itself fail (EPERM, exit 77) — and the helper binary
+    /// installs its own profile right after exec, before running any
+    /// guest code. Defaults to the Python profile.
     pub seccomp_profile: SeccompProfile,
+    /// When set, a pivot_root failure fails closed (exit 77) instead of
+    /// falling back to the legacy layout with a warning. The runtime
+    /// passes this in `restricted` mode; trusted/dev mode keeps the
+    /// warn-and-continue degradation.
+    pub require_pivot: bool,
     /// When set, exec `/usr/bin/true` instead of the runtime: a cheap
     /// availability probe that exercises the whole supervisor path.
     pub check: bool,
@@ -81,7 +92,7 @@ fn usage() -> String {
     "usage: cortexenv-supervisor --workspace <path> --runtime-root <path> \
      --runtime <path> --memory-bytes <n> --timeout-ms <n> \
      --processes <n> --fds <n> [--cgroup-procs <path>] \
-     [--seccomp-profile wasm|python|javascript] [--check] \
+     [--seccomp-profile wasm|python|javascript] [--require-pivot] [--check] \
      [-- <runtime args...>]"
         .to_string()
 }
@@ -97,6 +108,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
     let mut file_descriptors: Option<u64> = None;
     let mut cgroup_procs: Option<PathBuf> = None;
     let mut seccomp_profile = SeccompProfile::Python;
+    let mut require_pivot = false;
     let mut check = false;
     let mut runtime_args: Vec<OsString> = Vec::new();
 
@@ -147,6 +159,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
                     take_value(&mut items).and_then(|value| value.to_str()?.parse().ok());
             }
             "--check" => check = true,
+            "--require-pivot" => require_pivot = true,
             _ => return None,
         }
     }
@@ -162,6 +175,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
         file_descriptors: file_descriptors?,
         cgroup_procs,
         seccomp_profile,
+        require_pivot,
         check,
     })
 }
@@ -180,7 +194,10 @@ mod linux {
         unistd::{execv, fork, getegid, geteuid, ForkResult, Pid},
     };
     use sandbox_common::{ResourceLimits, SandboxError};
-    use sandbox_core::linux::{harden_child_detailed, ChildIsolationConfig};
+    use sandbox_core::linux::{
+        harden_child_detailed, ChildIsolationConfig, SeccompProfile,
+        JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES,
+    };
     use std::{
         ffi::CString,
         fs,
@@ -593,8 +610,15 @@ mod linux {
 
     /// The grandchild: PID 1 in the new PID namespace. Harden, then exec.
     fn run_grandchild(args: &SupervisorArgs, limits: &ResourceLimits) -> ! {
+        // The supervisor installs the seccomp filter before exec only
+        // for the Python profile: it allows `execve`, which the exec
+        // needs. The WASM/JavaScript profiles deny `execve`, so
+        // installing them first would make the exec itself fail (EPERM,
+        // exit 77); those helpers install their own profile right after
+        // exec, before running any guest code (see the helper mains).
         let config = ChildIsolationConfig {
             seccomp_profile: args.seccomp_profile,
+            require_seccomp: matches!(args.seccomp_profile, SeccompProfile::Python),
             ..ChildIsolationConfig::default()
         };
         let mounts = match harden_child_detailed(
@@ -607,12 +631,28 @@ mod linux {
             Ok(mounts) => mounts,
             Err(step) => fail(&format!("child hardening failed at step: {step}")),
         };
+        if args.seccomp_profile == SeccompProfile::JavaScript
+            && limits.memory_bytes < JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES
+        {
+            eprintln!(
+                "cortexenv-supervisor: note: RLIMIT_AS floored to {} bytes for the JavaScript helper (V8 reserves ~1 TiB virtual); it is a virtual-space guard only, not a real-memory bound — configure a cgroup memory.max for a hard RSS limit",
+                JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES
+            );
+        }
         if mounts.proc_masked {
             eprintln!(
                 "cortexenv-supervisor: warning: fresh procfs mount refused, /proc masked to /proc/self only"
             );
         }
         if !mounts.pivot_root {
+            if args.require_pivot {
+                // Restricted mode: the pivot_root minimal rootfs is a
+                // required isolation control. A kernel that refuses it
+                // fails the execution (exit 77, mapped to
+                // `SandboxError::Isolation` by the caller) instead of
+                // running the runtime over the visible host root.
+                fail("pivot_root minimal rootfs unavailable, failing closed in restricted mode");
+            }
             eprintln!(
                 "cortexenv-supervisor: warning: pivot_root minimal rootfs unavailable, host paths outside the private mounts stay visible"
             );
@@ -809,6 +849,50 @@ mod tests {
             "node",
         ]))
         .is_none());
+    }
+
+    #[test]
+    fn parses_require_pivot_flag() {
+        let args = parse_args(arg_strings(&[
+            "cortexenv-supervisor",
+            "--workspace",
+            "/tmp/ws",
+            "--runtime-root",
+            "/usr",
+            "--runtime",
+            "/usr/bin/python3",
+            "--memory-bytes",
+            "134217728",
+            "--timeout-ms",
+            "5000",
+            "--processes",
+            "32",
+            "--fds",
+            "64",
+            "--require-pivot",
+        ]))
+        .unwrap();
+        assert!(args.require_pivot);
+        // The flag defaults off: without it a pivot refusal only warns.
+        let args = parse_args(arg_strings(&[
+            "cortexenv-supervisor",
+            "--workspace",
+            "/tmp/ws",
+            "--runtime-root",
+            "/usr",
+            "--runtime",
+            "/usr/bin/python3",
+            "--memory-bytes",
+            "134217728",
+            "--timeout-ms",
+            "5000",
+            "--processes",
+            "32",
+            "--fds",
+            "64",
+        ]))
+        .unwrap();
+        assert!(!args.require_pivot);
     }
 
     #[test]

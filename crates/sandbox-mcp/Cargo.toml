@@ -1,0 +1,21 @@
+[package]
+name = "sandbox-mcp"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "MCP (Model Context Protocol) stdio server for CortexEnv — exposes the v1 execution API as tools"
+
+[[bin]]
+name = "cortexenv-mcp"
+path = "src/main.rs"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+axum = { version = "0.7", features = ["macros"] }
+tokio = { version = "1", features = ["full", "test-util"] }

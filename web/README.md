@@ -1,4 +1,4 @@
-# CortexEnv Analyst — web frontend (Phase 8)
+# CortexEnv Analyst — web frontend
 
 Private AI Data Analyst MVP web frontend for the CortexEnv v1 API.
 Vite + TypeScript, no UI framework. English/Burmese UI.
@@ -54,8 +54,8 @@ cannot call it. Two supported shapes:
 - **Ask about your data** — the chat composes editable Python from your
   question using the dataset's real columns. This is **template-based**:
   there is no live AI-agent endpoint on the server (the ReAct loop is a
-  library, not an HTTP endpoint; agent guardrails are Phase 9). Review
-  the code before running it. Generated code is stdlib-only — no
+  library, not an HTTP endpoint; the guardrails library is
+  `sandbox-agent`). Review the code before running it. Generated code is stdlib-only — no
   pandas/numpy is assumed, because the runtime has no allowlisted
   package profile yet.
 - **How data reaches a run** — the v1 contract has no dataset
@@ -113,7 +113,9 @@ cannot call it. Two supported shapes:
 
 ## Tests
 
-`npm test` — Vitest unit tests for the API client (headers, error
-mapping, request shape), CSV/JSON/Parquet validation, the NL→Python
-composer, i18n completeness (every EN key exists in MM), session
-storage rules, metrics parsing, and result-table extraction.
+`npm test` — 62 Vitest unit tests in 7 files, all passing: the API
+client (headers, error mapping, request shape), CSV/JSON/Parquet
+validation, the NL→Python composer, i18n completeness (every EN key
+exists in MM), session storage rules, metrics parsing, and
+result-table extraction. `npm run build` typechecks and builds into
+`web/dist`.

@@ -40,8 +40,13 @@ pub struct ChildIsolationConfig {
     /// Create user, mount, PID, network, UTS, and IPC namespaces.
     pub namespaces: bool,
     /// Require a usable seccomp backend before allowing execution.
+    /// Only meaningful together with `seccomp_profile` for runtimes
+    /// whose filter is installed before exec (Python): the
+    /// WASM/JavaScript helpers install their own profile after exec,
+    /// because their profiles deny `execve`.
     pub require_seccomp: bool,
-    /// Runtime-specific seccomp profile to install in the child.
+    /// Runtime-specific seccomp profile to install in the child (Python
+    /// only — see `require_seccomp`).
     pub seccomp_profile: SeccompProfile,
     /// Drop effective, permitted, inheritable, ambient, and bounding capabilities.
     pub drop_capabilities: bool,
@@ -130,19 +135,24 @@ pub fn unshare_runtime_namespaces() -> Result<(), SandboxError> {
 ///
 /// The values are pure so tests can check them without mutating the test
 /// process (rlimits are per-process, not per-thread).
-pub fn resource_limit_values(
+/// Derive the rlimit set for already-validated limits, with an
+/// explicit `RLIMIT_AS` value. Split from [`resource_limit_values`]
+/// so a runtime whose virtual reservations exceed the requested limit
+/// can be floored without re-validating (and rejecting) the floored
+/// value: validation applies to what the caller requested.
+fn resource_limit_values_for_memory(
     limits: &ResourceLimits,
-) -> Result<Vec<(Resource, rlim_t, rlim_t)>, SandboxError> {
-    limits.validate()?;
-    Ok(vec![
+    memory_bytes: u64,
+) -> Vec<(Resource, rlim_t, rlim_t)> {
+    vec![
         // Total virtual address space: the only memory rlimit the kernel
         // enforces. Python's own virtual size is ~15 MiB, well below the
         // 128 MiB default; cgroup `memory.max` remains the hard RSS control
         // where a delegated cgroup is available.
         (
             Resource::RLIMIT_AS,
-            limits.memory_bytes as rlim_t,
-            limits.memory_bytes as rlim_t,
+            memory_bytes as rlim_t,
+            memory_bytes as rlim_t,
         ),
         // Total CPU seconds: wall-clock timeout plus one second of slack so
         // a busy loop is killed by SIGXCPU even if the parent is slow.
@@ -170,7 +180,52 @@ pub fn resource_limit_values(
             limits.file_descriptors as rlim_t,
             limits.file_descriptors as rlim_t,
         ),
-    ])
+    ]
+}
+
+pub fn resource_limit_values(
+    limits: &ResourceLimits,
+) -> Result<Vec<(Resource, rlim_t, rlim_t)>, SandboxError> {
+    resource_limit_values_for_runtime(limits, SeccompProfile::Python)
+}
+
+/// Derive the rlimit set for a runtime profile: validates the
+/// requested limits, then floors `RLIMIT_AS` for profiles whose
+/// runtime reserves more virtual address space than the request
+/// allows (JavaScript/V8: ~1 TiB for its sandbox + cages — see
+/// [`JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES`]).
+pub fn resource_limit_values_for_runtime(
+    limits: &ResourceLimits,
+    profile: SeccompProfile,
+) -> Result<Vec<(Resource, rlim_t, rlim_t)>, SandboxError> {
+    limits.validate()?;
+    let memory_bytes = if profile == SeccompProfile::JavaScript {
+        limits
+            .memory_bytes
+            .max(JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES)
+    } else {
+        limits.memory_bytes
+    };
+    Ok(resource_limit_values_for_memory(limits, memory_bytes))
+}
+
+/// Apply rlimits for a runtime profile. Validates the requested limits,
+/// then derives the set with the profile's `RLIMIT_AS` floor applied:
+/// V8 reserves ~1 TiB of virtual address space at isolate creation
+/// (sandbox + pointer-compression cages), so the JavaScript profile's
+/// `RLIMIT_AS` is floored to
+/// [`JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES`] — a virtual-space guard
+/// only, not a real-memory bound (the hard RSS control is the cgroup
+/// `memory.max` where available). WASM's reservations fit the requested
+/// limit, so only JavaScript is floored.
+pub fn apply_resource_limits_for_runtime(
+    limits: &ResourceLimits,
+    profile: SeccompProfile,
+) -> Result<(), SandboxError> {
+    for (resource, soft, hard) in resource_limit_values_for_runtime(limits, profile)? {
+        setrlimit(resource, soft, hard).map_err(|_| SandboxError::Isolation)?;
+    }
+    Ok(())
 }
 
 /// Apply the computed kernel resource limits to the calling process.
@@ -216,7 +271,8 @@ pub fn harden_child_detailed(
     runtime: &Path,
 ) -> Result<SupervisorMounts, &'static str> {
     let mounts = prepare_supervisor_mounts_detailed(workspace, runtime_root, runtime)?;
-    apply_resource_limits(limits).map_err(|_| "resource limits")?;
+    apply_resource_limits_for_runtime(limits, config.seccomp_profile)
+        .map_err(|_| "resource limits")?;
 
     prctl::set_no_new_privs().map_err(|_| "no_new_privs")?;
 
@@ -262,8 +318,9 @@ fn drop_capabilities() -> Result<(), SandboxError> {
 /// paths outside those mounts are not visible at all. When the kernel
 /// refuses the pivot, the child keeps the previous layout — the same
 /// mounts built directly over the visible host root, with `/` remounted
-/// read-only where the environment allows — and the supervisor warns;
-/// see `SupervisorMounts::pivot_root`.
+/// read-only where the environment allows — and the supervisor binary
+/// either fails closed (exit 77, when `--require-pivot` was passed) or
+/// warns; see `SupervisorMounts::pivot_root`.
 #[cfg(target_os = "linux")]
 pub fn prepare_supervisor_mounts(
     workspace: &Path,
@@ -296,8 +353,9 @@ pub struct SupervisorMounts {
     /// True when the child now runs under the pivot_root minimal rootfs
     /// and the old host root is detached. False when the kernel refused
     /// the pivot and the child keeps the legacy layout over the visible
-    /// host root; the supervisor warns in that case, and the escape
-    /// tests stay `#[ignore]`d until a host where the pivot succeeds.
+    /// host root; the supervisor fails closed (exit 77) in that case
+    /// when `--require-pivot` was passed (restricted mode), and warns
+    /// otherwise (trusted/dev mode).
     pub pivot_root: bool,
     /// Path of the runtime binary inside the child's mount namespace.
     /// A runtime outside the runtime root (for example the WASM helper,
@@ -316,6 +374,17 @@ const PIVOT_OLD_DIR: &str = ".old";
 /// In-root path a runtime binary outside the runtime root is
 /// bind-mounted to.
 const OUT_OF_ROOT_RUNTIME_PATH: &str = "/cortexenv-runtime";
+
+/// Virtual-address-space floor applied to `RLIMIT_AS` for the
+/// JavaScript helper. V8 reserves ~1 TiB of virtual address space at
+/// isolate creation (sandbox + pointer-compression cages); below that
+/// the helper dies before running anything (`Oilpan: CagedHeap
+/// reservation` — verified: fails at 64 GiB, works at 1 TiB).
+/// `RLIMIT_AS` counts reservations, not use, so for JavaScript it is a
+/// virtual-space guard only, not a real-memory bound: the hard RSS
+/// control is the cgroup `memory.max` where a delegated cgroup is
+/// available. 2 TiB gives headroom over the observed 1 TiB threshold.
+pub const JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES: u64 = 2 * 1024 * 1024 * 1024 * 1024;
 
 /// Prepare the isolated mount table, reporting which mount failed.
 ///
@@ -830,6 +899,38 @@ mod tests {
         let mut limits = ResourceLimits::default();
         limits.memory_bytes = 0;
         assert!(resource_limit_values(&limits).is_err());
+    }
+
+    #[test]
+    fn javascript_profile_floors_rlimit_as_for_v8_reservations() {
+        let limits = ResourceLimits::default();
+        let get = |values: &[(Resource, rlim_t, rlim_t)]| {
+            values
+                .iter()
+                .find(|(item, _, _)| *item == Resource::RLIMIT_AS)
+                .map(|(_, soft, hard)| (*soft, *hard))
+                .unwrap()
+        };
+        // The requested 128 MiB would kill V8 at isolate creation
+        // (its sandbox + cages reserve ~1 TiB virtual), so the
+        // JavaScript profile floors RLIMIT_AS to 2 TiB.
+        assert_eq!(
+            get(&resource_limit_values_for_runtime(&limits, SeccompProfile::JavaScript).unwrap()),
+            (
+                JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES as rlim_t,
+                JAVASCRIPT_HELPER_VIRTUAL_FLOOR_BYTES as rlim_t
+            )
+        );
+        // Python and WASM keep the requested limit: their virtual
+        // footprints fit it.
+        assert_eq!(
+            get(&resource_limit_values_for_runtime(&limits, SeccompProfile::Python).unwrap()),
+            (128 * 1024 * 1024, 128 * 1024 * 1024)
+        );
+        assert_eq!(
+            get(&resource_limit_values_for_runtime(&limits, SeccompProfile::Wasm).unwrap()),
+            (128 * 1024 * 1024, 128 * 1024 * 1024)
+        );
     }
 
     #[test]

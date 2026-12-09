@@ -8,7 +8,9 @@
 //! Promise/event-loop work is not driven after the source script returns.
 use deno_core::{op2, JsRuntime, RuntimeOptions};
 use sandbox_common::{ExecutionRequest, ExecutionResult, NetworkPolicy, SandboxError};
+use serde::{Deserialize, Serialize};
 use std::{
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -130,6 +132,167 @@ pub(crate) async fn execute(request: &ExecutionRequest) -> Result<ExecutionResul
         .map_err(|error| SandboxError::Runtime(error.to_string()))?;
     timer.abort();
     result
+}
+
+/// Result object the JS helper writes to stdout (mirrors
+/// `sandbox-js-helper::HelperResult`; kept in sync by the supervised
+/// tests, not shared code — the helper is a separate binary).
+#[derive(Debug, Deserialize)]
+struct HelperResult {
+    exit_code: Option<i32>,
+    stdout: String,
+    stderr: String,
+    timed_out: bool,
+    #[allow(dead_code)]
+    duration_ms: u128,
+    error: Option<String>,
+}
+
+/// Request object written to the JS helper's stdin.
+#[derive(Debug, Serialize)]
+struct HelperRequest {
+    code: String,
+    timeout_ms: u64,
+    output_bytes: usize,
+}
+
+/// Supervisor + helper paths for the out-of-process JavaScript path,
+/// when the Linux sandbox is enabled and both binaries can be located.
+/// `None` means the supervised path is unavailable and the caller must
+/// fail closed (restricted mode) or fall back to the in-process adapter
+/// (trusted mode only).
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+pub(crate) fn supervised_paths() -> Option<(PathBuf, PathBuf)> {
+    if !crate::python::linux_supervisor_enabled() {
+        return None;
+    }
+    let supervisor = crate::python::supervisor_binary()?;
+    let helper = resolve_js_helper_binary(&supervisor)?;
+    Some((supervisor, helper))
+}
+
+/// Whether the supervised JavaScript path is available for `restricted` mode.
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+pub(crate) fn supervised_available() -> bool {
+    supervised_paths().is_some()
+}
+
+#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+pub(crate) fn supervised_available() -> bool {
+    false
+}
+
+/// Locate the `cortexenv-js-helper` binary (see
+/// `crate::supervised::resolve_helper_binary` for the search order).
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+fn resolve_js_helper_binary(supervisor: &Path) -> Option<PathBuf> {
+    crate::supervised::resolve_helper_binary(
+        supervisor,
+        "CORTEXENV_JS_HELPER",
+        "cortexenv-js-helper",
+    )
+}
+
+/// Execute a JavaScript request out-of-process: the supervisor forks the
+/// helper into fresh namespaces behind the JavaScript seccomp allowlist,
+/// the helper runs the script in a `deno_core` isolate and returns one
+/// JSON result on stdout. The spawn/drain/timeout/group-kill sequence
+/// lives in `crate::supervised::run_supervised`; this function only
+/// maps the helper's result object onto an `ExecutionResult`.
+///
+/// The helper's deadline timer is the request timeout; the runtime only
+/// kills the supervisor process group after the timeout plus slack, so
+/// a looping script is normally reported as a structured timeout by the
+/// helper itself. A supervisor exit 77 (isolation unavailable before
+/// exec) fails closed as `SandboxError::Isolation`; a script exception
+/// is `exit_code: 1`, exactly like the in-process adapter.
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+pub(crate) async fn execute_javascript_supervised(
+    request: &ExecutionRequest,
+    supervisor: &Path,
+    helper: &Path,
+) -> Result<ExecutionResult, SandboxError> {
+    use crate::supervised::SupervisedRun;
+
+    let started = Instant::now();
+    let limits = request.limits.clone();
+    let helper_request = HelperRequest {
+        code: request.code.clone(),
+        timeout_ms: limits.timeout_ms,
+        output_bytes: limits.output_bytes,
+    };
+    let helper_input = serde_json::to_string(&helper_request).map_err(|error| {
+        SandboxError::Runtime(format!("could not encode JavaScript request: {error}"))
+    })?;
+    // The helper's result JSON carries both console streams, each
+    // bounded by `output_bytes`, plus JSON overhead.
+    let stdout_cap = limits
+        .output_bytes
+        .saturating_mul(2)
+        .saturating_add(64 * 1024);
+    let run = crate::supervised::run_supervised(
+        request,
+        supervisor,
+        helper,
+        "javascript",
+        helper_input,
+        stdout_cap,
+    )
+    .await?;
+    let (stdout_bytes, stderr) = match run {
+        SupervisedRun::TimedOut => {
+            // Outer timeout: the helper never reported (hung past its own
+            // deadline). The group is dead; report a timeout.
+            return Ok(ExecutionResult {
+                id: request.id,
+                exit_code: None,
+                stdout: String::new(),
+                stderr: "execution timed out\n".into(),
+                timed_out: true,
+                duration_ms: started.elapsed().as_millis(),
+                completed_at: chrono::Utc::now(),
+                artifacts: Vec::new(),
+            });
+        }
+        SupervisedRun::Finished { stdout, stderr, .. } => (stdout, stderr),
+    };
+    let helper_result: HelperResult = serde_json::from_slice(&stdout_bytes).map_err(|error| {
+        SandboxError::Runtime(format!(
+            "JavaScript helper returned unparseable output: {error}; stdout: {}",
+            String::from_utf8_lossy(&stdout_bytes)
+                .chars()
+                .take(500)
+                .collect::<String>()
+        ))
+    })?;
+    if helper_result.timed_out {
+        return Ok(ExecutionResult {
+            id: request.id,
+            exit_code: None,
+            stdout: helper_result.stdout,
+            stderr: helper_result.stderr,
+            timed_out: true,
+            duration_ms: started.elapsed().as_millis(),
+            completed_at: chrono::Utc::now(),
+            artifacts: Vec::new(),
+        });
+    }
+    if let Some(error) = helper_result.error {
+        return Err(SandboxError::Runtime(error));
+    }
+    // The supervisor's stderr is helper diagnostics; the guest's own
+    // stderr travels inside the result object.
+    let _ = stderr;
+    Ok(ExecutionResult {
+        id: request.id,
+        exit_code: helper_result.exit_code,
+        stdout: helper_result.stdout,
+        stderr: helper_result.stderr,
+        timed_out: false,
+        duration_ms: started.elapsed().as_millis(),
+        completed_at: chrono::Utc::now(),
+        artifacts: Vec::new(),
+    })
 }
 
 fn execute_sync(
@@ -326,5 +489,170 @@ mod tests {
         let b = std::thread::spawn(run);
         a.join().unwrap();
         b.join().unwrap();
+    }
+
+    /// Resolve supervisor + helper for tests, bypassing the
+    /// `CORTEXENV_ENABLE_LINUX_SANDBOX` gate the way the Python
+    /// supervised tests do (they pass the supervisor path explicitly).
+    /// Returns `None` when either binary cannot be located.
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    fn test_supervised_paths() -> Option<(PathBuf, PathBuf)> {
+        let supervisor = crate::python::supervisor_binary()?;
+        let helper = resolve_js_helper_binary(&supervisor)?;
+        Some((supervisor, helper))
+    }
+
+    /// When the pilot gate sets `CORTEXENV_REQUIRE_SUPERVISOR`, a
+    /// skipped supervised test is a failure, not a pass: the gate must
+    /// prove the supervisor really ran. (Without it, a test binary
+    /// that cannot resolve the supervisor silently returns `None` and
+    /// reports `ok` — a vacuous pass that once hid the supervisor's
+    /// inability to exec the WASM/JS helpers at all.)
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    fn require_supervisor() -> bool {
+        std::env::var_os("CORTEXENV_REQUIRE_SUPERVISOR").is_some()
+    }
+
+    /// Run JavaScript behind the supervisor when the binaries exist;
+    /// skip (do not fail) where they or the kernel feature are unavailable.
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    async fn supervised(
+        code: &str,
+        limits: ResourceLimits,
+    ) -> Option<Result<ExecutionResult, SandboxError>> {
+        let Some((supervisor, helper)) = test_supervised_paths() else {
+            if require_supervisor() {
+                panic!(
+                    "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor/helper binaries could not be resolved"
+                );
+            }
+            return None;
+        };
+        let request = ExecutionRequest {
+            id: uuid::Uuid::new_v4(),
+            language: Language::JavaScript,
+            code: code.into(),
+            limits,
+            network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
+        };
+        match execute_javascript_supervised(&request, &supervisor, &helper).await {
+            Ok(result) => Some(Ok(result)),
+            Err(SandboxError::Isolation) => {
+                if require_supervisor() {
+                    panic!(
+                        "CORTEXENV_REQUIRE_SUPERVISOR is set but supervised execution failed with Isolation"
+                    );
+                }
+                eprintln!("skipping supervised test: supervisor isolation unavailable here");
+                None
+            }
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[tokio::test]
+    async fn supervised_javascript_executes_and_captures_output() {
+        let Some(result) =
+            supervised("console.log('hello', 'world');", ResourceLimits::default()).await
+        else {
+            return;
+        };
+        let result = result.unwrap();
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(result.stdout, "hello world\n");
+        assert!(!result.timed_out);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[tokio::test]
+    async fn supervised_javascript_exception_is_exit_one() {
+        let Some(result) = supervised(
+            "console.log('before'); throw new Error('broken');",
+            ResourceLimits::default(),
+        )
+        .await
+        else {
+            return;
+        };
+        let result = result.unwrap();
+        assert_eq!(result.exit_code, Some(1), "{result:?}");
+        assert_eq!(result.stdout, "before\n");
+        assert!(result.stderr.contains("broken"), "{result:?}");
+        assert!(!result.timed_out);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[tokio::test]
+    async fn supervised_javascript_infinite_loop_times_out() {
+        let mut limits = ResourceLimits::default();
+        limits.timeout_ms = 25;
+        let Some(result) = supervised("for (;;) {}", limits).await else {
+            return;
+        };
+        let result = result.unwrap();
+        assert!(result.timed_out, "{result:?}");
+        assert_eq!(result.exit_code, None);
+    }
+
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[test]
+    fn helper_resolution_fails_closed_on_an_explicit_bad_path() {
+        let saved = std::env::var_os("CORTEXENV_JS_HELPER");
+        std::env::set_var(
+            "CORTEXENV_JS_HELPER",
+            "/definitely/missing/cortexenv-js-helper",
+        );
+        let supervisor = PathBuf::from("/tmp/cortexenv-supervisor");
+        assert!(resolve_js_helper_binary(&supervisor).is_none());
+        match saved {
+            Some(value) => std::env::set_var("CORTEXENV_JS_HELPER", value),
+            None => std::env::remove_var("CORTEXENV_JS_HELPER"),
+        }
+    }
+
+    /// Deterministic xorshift64* PRNG (fixed seed, no extra dependency).
+    fn next_random(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        *state = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Seeded fuzz test: random source text must never panic the
+    /// JavaScript adapter. Each input either runs (exit 0), throws
+    /// (exit 1), or times out at the short deadline — all through the
+    /// normal result channel. A panic, a hang past the deadline, or a
+    /// process abort fails the test.
+    #[tokio::test]
+    async fn fuzz_random_source_is_rejected_or_timed_out() {
+        let mut state = 0x5EED_F00D_DEAD_BEEF_u64;
+        for _ in 0..16 {
+            let len = (next_random(&mut state) % 201) as usize;
+            let code: String = (0..len)
+                .map(|_| {
+                    // Printable ASCII: exercises the parser, string
+                    // handling, and statement parsing.
+                    ((next_random(&mut state) % 95) as u8 + 32) as char
+                })
+                .collect();
+            let result = execute(&request(&code, 25)).await;
+            assert!(
+                result.is_ok(),
+                "random source must return a result, not fail the adapter: {code:?}"
+            );
+            let result = result.unwrap();
+            assert!(
+                result.exit_code == Some(0) || result.exit_code == Some(1) || result.timed_out,
+                "unexpected outcome for random source: {result:?}"
+            );
+            assert!(
+                result.duration_ms < 2_000,
+                "random source ran past its deadline: {result:?}"
+            );
+        }
     }
 }

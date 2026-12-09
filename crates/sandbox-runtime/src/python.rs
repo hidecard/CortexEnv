@@ -8,9 +8,10 @@
 //! read-only `/usr`, private `/tmp` and `/workspace` tmpfs, masked `/proc`,
 //! rlimits, `no_new_privs`, capability drop, seccomp allowlist) before
 //! execing the interpreter. When the kernel refuses the pivot, the
-//! supervisor warns and falls back to the previous layout (private
-//! mounts over the visible host root) instead of failing closed — a
-//! known gap. Supervisor setup failure never falls back to an
+//! supervisor fails closed (exit 77) in `restricted` mode
+//! (`--require-pivot`, passed by the runtime) and warns and falls back
+//! to the previous layout (private mounts over the visible host root)
+//! in trusted/dev mode. Supervisor setup failure never falls back to an
 //! unrestricted interpreter: it fails with `SandboxError::Isolation`.
 //! `CORTEXENV_CGROUP_ROOT` separately opts into cgroup v2 resource controls
 //! and group cleanup when the kernel supports it. Without the supervisor
@@ -29,6 +30,8 @@ use sandbox_common::{
 };
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 use sandbox_core::linux::{ChildSupervisor, ChildSupervisorConfig, PreparedExecution};
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+use sandbox_core::security::SecurityMode;
 use sandbox_core::ExecutionWorkspace;
 use std::{
     ffi::OsString,
@@ -139,12 +142,21 @@ fn resolve_supervisor_binary() -> Option<PathBuf> {
         }
         return None;
     }
+    // Test binaries live under `target/debug/build/<crate>/<hash>/out/`
+    // (not `target/debug/deps/`), so a single parent hop never finds
+    // the supervisor next to them. Walk up from the executable: the
+    // `target/debug/` ancestor holds the freshly built supervisor.
+    // Deployed binaries sit next to their helpers, so the walk also
+    // covers `/usr/local/bin/` layouts.
     if let Ok(current) = std::env::current_exe() {
-        if let Some(dir) = current.parent().and_then(|deps| deps.parent()) {
-            let candidate = dir.join("cortexenv-supervisor");
+        let mut dir = current.parent().map(|path| path.to_path_buf());
+        for _ in 0..8 {
+            let Some(parent) = dir else { break };
+            let candidate = parent.join("cortexenv-supervisor");
             if candidate.is_file() {
                 return Some(candidate);
             }
+            dir = parent.parent().map(|path| path.to_path_buf());
         }
     }
     let name = OsString::from("cortexenv-supervisor");
@@ -211,6 +223,13 @@ async fn execute_with_options(
     let limits = request.limits.clone();
     let artifact_requests = request.artifacts.clone();
     let artifact_dir = artifact_dir.map(std::path::PathBuf::from);
+    // Restricted mode requires the pivot_root minimal rootfs: a kernel
+    // that refuses the pivot fails the execution instead of running
+    // Python over the visible host root.
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    let require_pivot = matches!(SecurityMode::configured(), Ok(SecurityMode::Restricted));
+    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    let require_pivot = false;
     let execution =
         async move {
             let mut command = python_command(
@@ -220,6 +239,7 @@ async fn execute_with_options(
                 cgroup_procs.as_deref(),
                 &limits,
                 &workspace_path,
+                require_pivot,
             );
             #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
             command.process_group(0);
@@ -476,6 +496,7 @@ fn python_command(
     cgroup_procs: Option<&Path>,
     limits: &ResourceLimits,
     workspace: &Path,
+    require_pivot: bool,
 ) -> Command {
     if let Some(supervisor) = supervisor {
         // Native supervisor path: the helper forks the child into fresh
@@ -498,6 +519,9 @@ fn python_command(
             .arg(limits.process_count.to_string())
             .arg("--fds")
             .arg(limits.file_descriptors.to_string());
+        if require_pivot {
+            command.arg("--require-pivot");
+        }
         if let Some(procs) = cgroup_procs {
             command.arg("--cgroup-procs").arg(procs);
         }
@@ -529,6 +553,7 @@ fn python_command(
     _cgroup_procs: Option<&Path>,
     _limits: &ResourceLimits,
     _workspace: &Path,
+    _require_pivot: bool,
 ) -> Command {
     let mut command = Command::new(interpreter);
     command.args(["-I", "-S", "-"]);
@@ -746,6 +771,29 @@ mod tests {
         }
     }
 
+    /// TODO 172 — startup/execution timeout: a Python child that sleeps
+    /// past its request timeout is killed and reported `timed_out`, and
+    /// the whole call returns well before the script would have
+    /// finished on its own (30 s sleep, 500 ms timeout, 15 s guard).
+    #[tokio::test]
+    async fn python_sleep_past_timeout_reports_timed_out_quickly() {
+        let mut req = request("import time\ntime.sleep(30)\n");
+        req.limits.timeout_ms = 500;
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            crate::Runtime::default().execute(req),
+        )
+        .await
+        .expect("timed-out execution must return within 15 s")
+        .unwrap();
+        assert!(result.timed_out, "sleep past timeout must report timed_out");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "execution must return well before the 30 s sleep would finish"
+        );
+    }
+
     #[test]
     fn linux_sandbox_setting_is_explicit_and_rejects_typos() {
         assert!(!parse_linux_sandbox_setting(None).unwrap());
@@ -758,17 +806,40 @@ mod tests {
         ));
     }
 
+    /// When the pilot gate sets `CORTEXENV_REQUIRE_SUPERVISOR`, a
+    /// skipped supervised test is a failure, not a pass: the gate must
+    /// prove the supervisor really ran. (Without it, a test binary
+    /// that cannot resolve the supervisor silently returns `None` and
+    /// reports `ok` — a vacuous pass that once hid the supervisor's
+    /// inability to exec the WASM/JS helpers at all.)
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    fn require_supervisor() -> bool {
+        std::env::var_os("CORTEXENV_REQUIRE_SUPERVISOR").is_some()
+    }
+
     /// Run Python behind the native supervisor when the kernel grants
     /// namespaces; skip (do not fail) where the supervisor binary or the
     /// kernel feature is unavailable.
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     async fn supervised(code: &str) -> Option<ExecutionResult> {
-        let supervisor = resolve_supervisor_binary()?;
+        let Some(supervisor) = resolve_supervisor_binary() else {
+            if require_supervisor() {
+                panic!(
+                    "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"
+                );
+            }
+            return None;
+        };
         let result =
             execute_with_options(&request(code), None, Some(supervisor.as_path()), None).await;
         match result {
             Ok(result) => Some(result),
             Err(SandboxError::Isolation) => {
+                if require_supervisor() {
+                    panic!(
+                        "CORTEXENV_REQUIRE_SUPERVISOR is set but supervised execution failed with Isolation"
+                    );
+                }
                 eprintln!("skipping supervised test: supervisor isolation unavailable here");
                 None
             }
@@ -778,13 +849,25 @@ mod tests {
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     async fn supervised_with_limits(code: &str, limits: ResourceLimits) -> Option<ExecutionResult> {
-        let supervisor = resolve_supervisor_binary()?;
+        let Some(supervisor) = resolve_supervisor_binary() else {
+            if require_supervisor() {
+                panic!(
+                    "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"
+                );
+            }
+            return None;
+        };
         let mut req = request(code);
         req.limits = limits;
         let result = execute_with_options(&req, None, Some(supervisor.as_path()), None).await;
         match result {
             Ok(result) => Some(result),
             Err(SandboxError::Isolation) => {
+                if require_supervisor() {
+                    panic!(
+                        "CORTEXENV_REQUIRE_SUPERVISOR is set but supervised execution failed with Isolation"
+                    );
+                }
                 eprintln!("skipping supervised test: supervisor isolation unavailable here");
                 None
             }
@@ -1427,6 +1510,7 @@ mod tests {
             None,
             &ResourceLimits::default(),
             Path::new("/tmp"),
+            false,
         );
         command
             .process_group(0)

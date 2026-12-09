@@ -3011,7 +3011,9 @@ mod tests {
     #[tokio::test]
     async fn tenant_isolation_between_jwt_principals() {
         let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
-        let alice = mint_jwt("alice", &[], secret);
+        // Alice is a developer so she can upload artifacts for her job;
+        // Bob is a plain user; Carol is an operator.
+        let alice = mint_jwt("alice", &["developer"], secret);
         let bob = mint_jwt("bob", &[], secret);
         let carol = mint_jwt("carol", &["operator"], secret);
         let app =
@@ -3071,6 +3073,87 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        // Bob cannot cancel Alice's job either (not found, not
+        // forbidden: no cross-tenant existence leak).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{id}/cancel"))
+                    .header("authorization", format!("Bearer {bob}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Alice uploads an artifact for her (completed) job; Bob cannot
+        // download it, while Carol (operator) can. (`wait_for_status`
+        // uses the unauthenticated `get_job` helper, which this
+        // auth-configured router rejects with 401, so poll with Alice's
+        // token here instead.)
+        let mut completed = false;
+        for _ in 0..100 {
+            let (status, value) = get_job_as(app.clone(), id, &alice).await;
+            assert_eq!(status, StatusCode::OK);
+            if value.get("status").and_then(|s| s.as_str()) == Some("completed") {
+                completed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert!(completed, "Alice's job did not complete");
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{id}/artifacts"))
+                    .header("authorization", format!("Bearer {alice}"))
+                    .header("x-artifact-name", "notes.txt")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("hello artifact"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let entry: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sha256 = entry["sha256"].as_str().unwrap().to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/artifacts/{sha256}"))
+                    .header("authorization", format!("Bearer {bob}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/artifacts/{sha256}"))
+                    .header("authorization", format!("Bearer {carol}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello artifact");
     }
 
     #[tokio::test]
@@ -3382,19 +3465,44 @@ mod tests {
         (status, value)
     }
 
+    /// Wait until the worker task for a submitted job has actually
+    /// started (`AppState::in_flight > 0`). This is NOT the same as the
+    /// API status "running": the API maps Queued/Starting/Running all
+    /// to "running" (lib.rs:394), so a status poll can return before
+    /// the worker holds its `InFlightGuard` — and `shutdown()` would
+    /// then report drained immediately. Shutdown tests must gate on
+    /// this counter, the same signal `shutdown()` itself reads.
+    async fn wait_for_in_flight(state: &Arc<AppState>, attempts: u32) {
+        for _ in 0..attempts {
+            if state.in_flight.load(Ordering::Relaxed) > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("job never entered the in-flight set");
+    }
+
     async fn wait_for_status(
         app: Router,
         id: Uuid,
         wanted: &str,
         attempts: u32,
     ) -> serde_json::Value {
+        // Polls at 4 req/s: the global governor allows 10 req/s with a
+        // burst of 20, and polling at exactly the refill rate (10/s) is
+        // flaky under GCRA jitter. A 429 is treated as "not yet" rather
+        // than a failure — the job state is what this helper pins.
         for _ in 0..attempts {
             let (status, value) = get_job(app.clone(), id).await;
+            if status == StatusCode::TOO_MANY_REQUESTS {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                continue;
+            }
             assert_eq!(status, StatusCode::OK);
             if value.get("status").and_then(|s| s.as_str()) == Some(wanted) {
                 return value;
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
         panic!("job {id} did not reach status {wanted}");
     }
@@ -3972,5 +4080,111 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NO_CONTENT);
         let (status, _) = get_job(app, id).await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    /// TODO 172 — startup timeout: a freshly built server must answer
+    /// /health on a real listener within the deadline. (Startup has no
+    /// configured deadline in main.rs — bind + router build is fast and
+    /// this test pins that it stays fast; a hang here fails the test
+    /// via the 10 s poll deadline instead of hanging the suite.)
+    #[tokio::test]
+    async fn server_becomes_healthy_within_deadline() {
+        let (app, _state) = server(Arc::new(Runtime::default()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+        let started = std::time::Instant::now();
+        let deadline = Duration::from_secs(10);
+        loop {
+            if let Ok(response) = client.get(format!("http://{addr}/health")).send().await {
+                if response.status().is_success() {
+                    assert_eq!(response.text().await.unwrap().trim(), "ok");
+                    break;
+                }
+            }
+            assert!(
+                started.elapsed() < deadline,
+                "server did not become healthy within 10 s"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            started.elapsed() < deadline,
+            "health became ready only after the deadline"
+        );
+        serve.abort();
+    }
+
+    /// TODO 172 — shutdown drain: a 2 s in-flight job finishes and
+    /// `AppState::shutdown` reports drained within the grace period.
+    /// The elapsed-time assertion is the point: without it the test
+    /// would pass even if `shutdown` returned instantly (the job
+    /// completes on its own ~2 s later). `shutdown` must take ~2 s
+    /// because it waited for the job.
+    #[tokio::test]
+    async fn shutdown_drains_in_flight_job() {
+        let (app, state) = server(Arc::new(Runtime::default()));
+        let (status, id) =
+            submit_async(app.clone(), python_body("import time\ntime.sleep(2)"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("job id");
+        wait_for_in_flight(&state, 100).await;
+        let started = std::time::Instant::now();
+        let drained = state.shutdown(Duration::from_secs(10)).await;
+        assert!(drained, "shutdown should drain a 2 s job within 10 s");
+        assert!(
+            started.elapsed() >= Duration::from_millis(1000),
+            "shutdown returned in {:?}, it did not wait for the 2 s job",
+            started.elapsed()
+        );
+        let value = wait_for_status(app.clone(), id, "completed", 100).await;
+        assert_eq!(value["status"], "completed");
+    }
+
+    /// TODO 172 — shutdown grace expiry: a 30 s in-flight job is still
+    /// running when a 200 ms grace period expires, so `shutdown`
+    /// reports not-drained. The job is cancelled afterwards so no stray
+    /// child outlives the test.
+    #[tokio::test]
+    async fn shutdown_grace_expiry_reports_not_drained() {
+        let (app, state) = server(Arc::new(Runtime::default()));
+        let (status, id) = submit_async(
+            app.clone(),
+            python_body("import time\ntime.sleep(30)"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("job id");
+        wait_for_in_flight(&state, 100).await;
+        let drained = state.shutdown(Duration::from_millis(200)).await;
+        assert!(
+            !drained,
+            "shutdown with 200 ms grace must report a 30 s job as not drained"
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        // Cancelling a running job lands in "failed" with "cancelled"
+        // in the error — the established contract pinned by
+        // async_job_cancel_queued_then_running (the abort kills the
+        // child; only a Queued/Starting cancel reaches "cancelled").
+        let value = wait_for_status(app.clone(), id, "failed", 150).await;
+        assert!(
+            value["error"].as_str().unwrap().contains("cancelled"),
+            "{value}"
+        );
     }
 }

@@ -70,7 +70,10 @@ gate() {  # gate <name> <ok: 0|1> <detail>
 
 # ---------------------------------------------------------------- G0: setup
 mkdir -p "$WORKDIR"
-if ! cargo build -q -j2 -p sandbox-cli -p sandbox-api --bin cortexenv --bin cortexenv-server 2>"$WORKDIR/build.log"; then
+# Build the whole workspace, not just the server/CLI: the supervised_*
+# tests silently skip when the supervisor/helper binaries cannot be
+# resolved, so the gate must guarantee they exist before any test runs.
+if ! cargo build -q -j2 --workspace 2>"$WORKDIR/build.log"; then
     echo "FATAL: cargo build failed; see $WORKDIR/build.log"
     tail -20 "$WORKDIR/build.log"
     exit 2
@@ -82,7 +85,14 @@ SUPERVISOR="$ROOT/target/debug/cortexenv-supervisor"
 # be resolved (they return early on None). Export the explicit path so
 # the suite really exercises the supervisor; G3 still fails the gate if
 # a test prints "skipping supervised test" (isolation unavailable).
+# CORTEXENV_REQUIRE_SUPERVISOR turns any silent skip into a panic, so a
+# vacuous "ok" cannot hide a supervisor that never ran: test binaries
+# live under target/debug/build/<crate>/<hash>/out/ (not deps/), so the
+# current-exe fallback alone never resolves the supervisor, and a
+# dispatch test that removed this var once poisoned every later test
+# in the same process (fixed: dispatch tests restore it now).
 export CORTEXENV_SUPERVISOR="$SUPERVISOR"
+export CORTEXENV_REQUIRE_SUPERVISOR=1
 
 # ---------------------------------------------------------------- G1: fmt
 if cargo fmt --all -- --check >"$WORKDIR/fmt.log" 2>&1; then
@@ -111,6 +121,15 @@ if cargo test -j2 --workspace -- --test-threads=1 --nocapture \
         supervised_descendant_is_killed_on_timeout \
         kills_descendant_in_child_process_group_on_timeout \
         terminates_child_on_timeout \
+        supervised_wasm_executes_trivial_module \
+        supervised_wasm_trap_is_a_runtime_error \
+        supervised_wasm_infinite_loop_times_out \
+        wasm_dispatch_uses_the_supervisor_when_enabled \
+        supervised_javascript_executes_and_captures_output \
+        supervised_javascript_exception_is_exit_one \
+        supervised_javascript_infinite_loop_times_out \
+        javascript_dispatch_uses_the_supervisor_when_enabled \
+        javascript_executes_in_restricted_mode_behind_supervisor \
         injection::tests \
         policy::tests \
         workspace_rejects_traversal_and_cleans_up \
@@ -124,6 +143,14 @@ if cargo test -j2 --workspace -- --test-threads=1 --nocapture \
     if grep -q "skipping supervised test" "$G3_LOG"; then
         SKIPPED=$(grep -c "skipping supervised test" "$G3_LOG")
         gate "G3 adversarial subset" 1 "$G3_PASSED passed but $SKIPPED supervised test(s) SKIPPED vacuously (supervisor unavailable here); supervisor evidence is NOT proven in this environment"
+    elif ! grep -q "supervised_javascript_executes_and_captures_output \.\.\. ok" "$G3_LOG" \
+        || ! grep -q "supervised_wasm_executes_trivial_module \.\.\. ok" "$G3_LOG"; then
+        # The supervised_* helpers return early (silently) when a helper
+        # binary cannot be resolved; a missing "ok" line here means the
+        # helper tests never ran, even though the suite passed. (With
+        # CORTEXENV_REQUIRE_SUPERVISOR exported above, a silent return
+        # panics instead, so this is belt-and-braces.)
+        gate "G3 adversarial subset" 1 "$G3_PASSED passed but a supervised helper test did not run (binary unresolvable); supervisor evidence is NOT proven in this environment"
     else
         gate "G3 adversarial subset" 0 "$G3_PASSED passed, supervisor-backed tests really ran (no vacuous skips)"
     fi

@@ -113,6 +113,31 @@ server {
    supported.
 5. **Never** upgrade and change the security mode in the same step.
 
+## Docker image scanning
+
+The CI `docker` job builds the image and scans it with Trivy
+(`aquasecurity/trivy-action`, `image-ref: cortexenv:ci`): the build
+fails on any known-fixed CRITICAL vulnerability (`ignore-unfixed:
+true`, so advisories without a patch are reported but do not fail).
+That is the image-scan gate (release-gate item 19); its first evidence
+comes from the first CI run after the step lands.
+
+Locally (a host with Docker; the dev VM has none):
+
+```sh
+docker build --tag cortexenv:ci .
+trivy image --severity CRITICAL --ignore-unfixed cortexenv:ci
+```
+
+If the scan fails, update the base image (`debian:bookworm-slim`) or
+the affected package in the `Dockerfile` and rebuild — do not weaken
+the severity threshold to make CI green. The image ships the
+supervisor and both helper binaries
+(`cortexenv-supervisor`, `cortexenv-wasm-helper`,
+`cortexenv-js-helper`); a missing helper fails restricted-mode
+executions closed, so a scan that only checks the server binary is
+not sufficient — Trivy scans the whole image.
+
 ## Capacity planning
 
 - One worker slot per concurrent execution
