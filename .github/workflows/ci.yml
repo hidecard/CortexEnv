@@ -68,5 +68,21 @@ jobs:
         uses: actions/checkout@v4
       - name: Build Docker image
         run: docker build --tag cortexenv:ci .
+      - name: Scan image with Trivy
+        # Security gate (release-gate item 19): the image must have no
+        # known-fixed CRITICAL vulnerability. `ignore-unfixed` keeps the
+        # gate to findings with a patch available; unfixed advisories are
+        # reported but do not fail the build. If this step fails, update
+        # the base image or the affected package — that is the gate
+        # working, not a flaky test. First evidence comes from the first
+        # CI run after this step lands; no Docker exists in the dev VM
+        # to run the scan locally (see docs/operations.md).
+        uses: aquasecurity/trivy-action@0.24.0
+        with:
+          image-ref: cortexenv:ci
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: 'CRITICAL'
       - name: Run Docker health smoke test
         run: bash scripts/docker-smoke-test.sh
