@@ -1,2 +1,7 @@
 /.kilo
 /target
+/web/node_modules
+/web/dist
+/pilot.env
+/config/principals.json
+/pilot-data/feedback.jsonl

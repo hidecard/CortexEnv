@@ -1,0 +1,63 @@
+groups:
+  - name: cortexenv
+    interval: 30s
+    rules:
+      - alert: CortexEnvHighErrorRate
+        expr: |
+          (
+            rate(cortexenv_executions_failed_total[5m])
+            /
+            clamp_min(rate(cortexenv_executions_started_total[5m]), 0.001)
+          ) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CortexEnv execution error rate above 5% (5m)"
+          runbook: "docs/operations.md#incident-response-runbook"
+
+      - alert: CortexEnvIsolationFailures
+        expr: increase(cortexenv_executions_isolation_failed_total[5m]) > 0
+        for: 0m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CortexEnv isolation failure detected"
+          runbook: "docs/operations.md#incident-response-runbook"
+
+      - alert: CortexEnvQueueFull
+        expr: increase(cortexenv_queue_rejected_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CortexEnv job queue is rejecting submissions"
+
+      - alert: CortexEnvWorkerStale
+        expr: cortexenv_worker_heartbeat_age_seconds > 60
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "CortexEnv worker heartbeat stale (>60s)"
+
+      - alert: CortexEnvHighTimeoutRate
+        expr: |
+          (
+            rate(cortexenv_executions_timed_out_total[10m])
+            /
+            clamp_min(rate(cortexenv_executions_started_total[10m]), 0.001)
+          ) > 0.10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CortexEnv timeout rate above 10% (10m)"
+
+      - alert: CortexEnvAuthFailuresSpike
+        expr: rate(cortexenv_auth_failures_total[1m]) > 0.33
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "CortexEnv auth failures above 20/min"

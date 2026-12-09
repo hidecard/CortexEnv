@@ -16,6 +16,18 @@ pub struct OpenAiCompatibleClient {
 }
 
 impl OpenAiCompatibleClient {
+    /// Build a client from environment-sourced [`crate::config::ModelConfig`].
+    ///
+    /// The key comes from the environment only (see `ModelConfig::from_env`);
+    /// this constructor never substitutes a default or placeholder key.
+    pub fn from_config(config: &crate::config::ModelConfig) -> Result<Self, LlmError> {
+        Self::new(
+            &config.base_url,
+            config.api_key.clone(),
+            config.model.clone(),
+        )
+    }
+
     /// Create a provider client from a versioned API base URL, API key, and model.
     ///
     /// For example, `https://api.openai.com/v1` is extended with

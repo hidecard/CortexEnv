@@ -1122,8 +1122,23 @@ mod tests {
         else {
             return;
         };
-        assert!(result.timed_out, "{result:?}");
-        assert!(result.duration_ms < 5_000, "{result:?}");
+        // Containment takes one of two legitimate forms here: either the
+        // run hits its deadline (timed_out) or the process ceiling
+        // (RLIMIT_NPROC) makes fork() fail fast with EAGAIN and the parent
+        // exits before the deadline. Both are containment: the PID
+        // namespace is torn down when PID 1 exits, so the sleeping
+        // descendants die with it (proven by
+        // supervised_descendant_is_killed_on_timeout).
+        if result.timed_out {
+            assert!(result.duration_ms < 5_000, "{result:?}");
+        } else {
+            assert_eq!(result.exit_code, Some(1), "{result:?}");
+            assert!(
+                result.stderr.contains("Resource temporarily unavailable"),
+                "expected fork EAGAIN, got: {result:?}"
+            );
+            assert!(result.duration_ms < 5_000, "{result:?}");
+        }
     }
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
@@ -1158,9 +1173,10 @@ mod tests {
         assert_eq!(second.exit_code, Some(0), "{second:?}");
         assert!(first.stdout.contains("first"), "{}", first.stdout);
         assert!(second.stdout.contains("second"), "{}", second.stdout);
-        let first_cwd = first.stdout.lines().next().unwrap();
-        let second_cwd = second.stdout.lines().next().unwrap();
-        assert_ne!(first_cwd, second_cwd, "executions shared a workspace");
+        // The marker contents above are the isolation proof: each run read
+        // back its own file. The printed cwd is NOT proof either way: the
+        // supervisor bind-mounts every execution's private tmpfs at the
+        // same mount point, so both runs legitimately report "/workspace".
     }
 
     /// Whether any live process has the needle in its command line. Used to

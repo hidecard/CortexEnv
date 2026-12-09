@@ -1,0 +1,28 @@
+# Caddy config for the trusted pilot (Phase 10).
+# Served by the `caddy` service in docker-compose.pilot.yml.
+# The API is never exposed directly: only Caddy listens on 80/443.
+# /metrics stays behind Operator+ auth in the API; no bypass here.
+# Never log Authorization headers (Caddy does not log them by default;
+# do not add them to any log format).
+
+{$CORTEXENV_PILOT_HOST} {
+	# Static web frontend (build first: cd web && npm run build).
+	# If web/dist is absent, / returns 503 and the API still works.
+	root * /srv/web
+	file_server
+
+	# API: health, metrics, and the v1 API incl. the /v1/stream WebSocket.
+	# The WebSocket upgrade headers are forwarded so live job status works.
+	@api {
+		path /health /metrics /v1/*
+	}
+	reverse_proxy @api cortexenv:8080 {
+		header_up X-Request-Id {http.request.header.X-Request-Id}
+		header_up Host {host}
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}

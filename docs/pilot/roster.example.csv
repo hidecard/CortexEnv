@@ -1,0 +1,11 @@
+# Pilot roster CSV for scripts/provision-pilot-users.sh — EXAMPLE ONLY.
+# One row per pilot user. Columns: pilot_id,org,role
+# Roles: user, developer, operator, administrator (case-insensitive).
+# Keep exactly one administrator and one operator in the pilot.
+pilot_id,org,role
+pilot-01,example-org,user
+pilot-02,example-org,user
+pilot-03,example-org,developer
+pilot-04,example-org,user
+pilot-05,example-org,operator
+pilot-08,example-org,administrator

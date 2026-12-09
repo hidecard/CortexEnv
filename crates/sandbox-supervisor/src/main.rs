@@ -16,12 +16,25 @@
 //!    and execs the runtime; the middle child waits for it and exits with
 //!    its status,
 //! 5. the supervisor waits for the middle child and exits with its status.
+//!    If the runtime was killed by a signal, the middle child and then the
+//!    supervisor die by that same signal (see `die_by_signal`), so the
+//!    runtime observes a signal death rather than a synthetic exit code.
+//!    After the runtime exits, the middle child copies the runtime's
+//!    `/workspace` files back into the host workspace directory before
+//!    exiting, so requested artifacts survive (see `copy_workspace_back`).
 //!
 //! Exit codes: `0` on success, the child's exit code when the runtime ran,
-//! `128 + signal` when the child was killed by a signal, `77` when the
-//! required Linux isolation is unavailable or fails in this environment
-//! (fail closed — the caller must never fall back to an unrestricted
-//! runtime), `2` for a usage error.
+//! the child was killed by a signal (the supervisor dies by the same signal,
+//! so the caller observes a signal death — exit code `None` — instead of a
+//! synthetic `128 + signal` code), `77` when the required Linux isolation is
+//! unavailable or fails in this environment (fail closed — the caller must
+//! never fall back to an unrestricted runtime), `2` for a usage error.
+//!
+//! After the runtime exits, the middle child copies files the runtime wrote
+//! to the private `/workspace` tmpfs back into the host workspace directory
+//! (bounded: regular files only, 10 MiB per file, 64 MiB total) so requested
+//! artifacts survive the namespace teardown. The copy is best-effort: a
+//! failure never changes the exit code.
 //!
 //! The supervisor writes diagnostics to stderr prefixed with
 //! `cortexenv-supervisor:` and never writes to stdout, so the runtime's
@@ -140,9 +153,11 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
 mod linux {
     use super::{SupervisorArgs, EXIT_UNAVAILABLE};
     use nix::{
+        fcntl::{openat, OFlag},
         sched::{unshare, CloneFlags},
         sys::{
             signal::{kill, raise, Signal},
+            stat::Mode,
             wait::{waitpid, WaitPidFlag, WaitStatus},
         },
         unistd::{execv, fork, getegid, geteuid, ForkResult, Pid},
@@ -152,7 +167,10 @@ mod linux {
     use std::{
         ffi::CString,
         fs,
-        os::unix::ffi::OsStrExt,
+        os::unix::{
+            ffi::OsStrExt,
+            io::{AsRawFd, FromRawFd, RawFd},
+        },
         path::{Path, PathBuf},
         process::ExitCode,
     };
@@ -212,11 +230,224 @@ mod linux {
     }
 
     /// Map a child's wait status to the supervisor exit code.
+    ///
+    /// A signal death is NOT mapped to `128 + signal` here: the caller
+    /// (see `die_by_signal`) dies by the same signal instead, so the
+    /// runtime observes a signal death (exit code `None`) exactly like the
+    /// unsupervised path. This helper is only for the plain-exit case.
     pub fn exit_code_for_status(status: WaitStatus) -> Option<i32> {
         match status {
             WaitStatus::Exited(_, code) => Some(code),
-            WaitStatus::Signaled(_, signal, _) => Some(128 + signal as i32),
             _ => None,
+        }
+    }
+
+    /// Die by `signal` so the caller observes a signal death (no exit
+    /// code) instead of a synthetic `128 + signal` code.
+    ///
+    /// The runtime distinguishes "killed by a signal" (`exit_code: None`)
+    /// from "exited N"; the unsupervised Python path reports signal deaths
+    /// that way, and the supervised path must match. The handler is reset
+    /// to default and the signal unblocked first (a handler installed by
+    /// the caller would otherwise swallow it). If the raise still does
+    /// not terminate this process, fall back to exiting with `128 +
+    /// signal` (the old behavior) rather than hanging.
+    #[allow(unsafe_code)]
+    fn die_by_signal(signal: Signal) -> ! {
+        use nix::sys::signal::{pthread_sigmask, SigHandler, SigSet, SigmaskHow};
+        use nix::unistd::getpid;
+        let mut unblock = SigSet::empty();
+        unblock.add(signal);
+        let _ = pthread_sigmask(SigmaskHow::SIG_UNBLOCK, Some(&unblock), None);
+        // nix::sys::signal::signal is unsafe: installing SIG_DFL for a
+        // signal this process is about to raise on itself is safe here.
+        let _ = unsafe { nix::sys::signal::signal(signal, SigHandler::SigDfl) };
+        let _ = kill(getpid(), signal);
+        std::process::exit(128 + signal as i32);
+    }
+
+    /// Open the host workspace directory before any namespace is entered.
+    ///
+    /// The descriptor is inherited across `fork` (it is `CLOEXEC`, so the
+    /// exec'd runtime never sees it) and lets the middle child copy the
+    /// runtime's `/workspace` files back to the host after the runtime
+    /// exits — the host workspace path itself is hidden inside the mount
+    /// namespace (`/tmp` is a fresh tmpfs there). `None` when the directory
+    /// cannot be opened; the copy-back is then skipped, never fatal.
+    #[allow(unsafe_code)]
+    fn open_host_workspace(path: &Path) -> Option<RawFd> {
+        let cpath = CString::new(path.as_os_str().as_bytes()).ok()?;
+        let fd = unsafe {
+            libc::open(
+                cpath.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            None
+        } else {
+            Some(fd)
+        }
+    }
+
+    /// Maximum bytes copied back for one artifact file (matches
+    /// `ArtifactRequest::MAX_ARTIFACT_BYTES` in the runtime).
+    const COPY_BACK_MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+    /// Maximum total bytes copied back (matches the `/workspace` tmpfs size).
+    const COPY_BACK_MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+    /// Maximum files copied back per execution.
+    const COPY_BACK_MAX_FILES: usize = 128;
+    /// Maximum subdirectory depth copied back.
+    const COPY_BACK_MAX_DEPTH: usize = 4;
+
+    /// Running totals for a copy-back pass.
+    struct CopyBackState {
+        /// Bytes copied so far.
+        total: u64,
+        /// Files copied so far.
+        files: usize,
+        /// Files skipped (symlink, oversize, or a cap was reached).
+        skipped: usize,
+    }
+
+    /// Copy files the runtime wrote to the private `/workspace` tmpfs back
+    /// into the host workspace directory (`host_ws_fd`, opened before the
+    /// fork). Best-effort: any failure is logged and ignored — the runtime
+    /// treats missing artifacts as absent, never as a job failure.
+    ///
+    /// Only regular files are copied, symlinks are never followed (an
+    /// untrusted runtime could otherwise point one at a host file), and
+    /// the per-file / total / count / depth caps above apply.
+    fn copy_workspace_back(host_ws_fd: RawFd) {
+        let mut state = CopyBackState {
+            total: 0,
+            files: 0,
+            skipped: 0,
+        };
+        copy_dir_back(Path::new("/workspace"), host_ws_fd, 0, &mut state);
+        if state.skipped > 0 {
+            eprintln!(
+                "cortexenv-supervisor: warning: copy-back skipped {} file(s) (symlink, oversize, or cap reached)",
+                state.skipped
+            );
+        }
+    }
+
+    /// Copy one directory of the tmpfs workspace into a host directory
+    /// referred to by `dst_fd`. `depth` counts subdirectory levels below
+    /// `/workspace`.
+    #[allow(unsafe_code)]
+    fn copy_dir_back(src: &Path, dst_fd: RawFd, depth: usize, state: &mut CopyBackState) {
+        if depth > COPY_BACK_MAX_DEPTH
+            || state.files >= COPY_BACK_MAX_FILES
+            || state.total >= COPY_BACK_MAX_TOTAL_BYTES
+        {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(src) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if state.files >= COPY_BACK_MAX_FILES || state.total >= COPY_BACK_MAX_TOTAL_BYTES {
+                return;
+            }
+            let path = entry.path();
+            let Ok(meta) = path.symlink_metadata() else {
+                state.skipped += 1;
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                state.skipped += 1;
+                continue;
+            }
+            let Some(name) = path.file_name() else {
+                state.skipped += 1;
+                continue;
+            };
+            if meta.is_dir() {
+                if depth >= COPY_BACK_MAX_DEPTH {
+                    state.skipped += 1;
+                    continue;
+                }
+                if mkdirat(dst_fd, name) {
+                    if let Ok(sub_fd) = openat(
+                        Some(dst_fd),
+                        name,
+                        OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    ) {
+                        copy_dir_back(&path, sub_fd, depth + 1, state);
+                    }
+                } else {
+                    state.skipped += 1;
+                }
+                continue;
+            }
+            if !meta.is_file() {
+                state.skipped += 1;
+                continue;
+            }
+            if meta.len() > COPY_BACK_MAX_FILE_BYTES {
+                state.skipped += 1;
+                continue;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                state.skipped += 1;
+                continue;
+            };
+            if bytes.len() as u64 > COPY_BACK_MAX_FILE_BYTES
+                || state.total + bytes.len() as u64 > COPY_BACK_MAX_TOTAL_BYTES
+            {
+                state.skipped += 1;
+                continue;
+            }
+            match openat(
+                Some(dst_fd),
+                name,
+                OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_TRUNC | OFlag::O_CLOEXEC,
+                Mode::from_bits_truncate(0o600),
+            ) {
+                Ok(file) => {
+                    use std::io::Write;
+                    // nix 0.29 openat returns a raw fd, not an OwnedFd.
+                    let mut file = unsafe { fs::File::from_raw_fd(file) };
+                    if file.write_all(&bytes).is_ok() {
+                        state.total += bytes.len() as u64;
+                        state.files += 1;
+                    } else {
+                        state.skipped += 1;
+                    }
+                }
+                Err(_) => state.skipped += 1,
+            }
+        }
+    }
+
+    /// Create a subdirectory `name` inside the directory `dir_fd`.
+    /// Returns false when the name already exists as a non-directory or
+    /// the creation fails; an already-existing directory is fine.
+    #[allow(unsafe_code)]
+    fn mkdirat(dir_fd: RawFd, name: &std::ffi::OsStr) -> bool {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(cname) = CString::new(name.as_bytes()) else {
+            return false;
+        };
+        let rc = unsafe { libc::mkdirat(dir_fd, cname.as_ptr(), 0o700) };
+        if rc == 0 {
+            return true;
+        }
+        // EEXIST: usable only when the existing entry is a directory.
+        if unsafe { *libc::__errno_location() } != libc::EEXIST {
+            return false;
+        }
+        match openat(
+            Some(dir_fd),
+            name,
+            OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(_) => true,
+            Err(_) => false,
         }
     }
 
@@ -261,7 +492,7 @@ mod linux {
                     }
                 }
                 WaitStatus::Exited(_, code) => return code,
-                WaitStatus::Signaled(_, signal, _) => return 128 + signal as i32,
+                WaitStatus::Signaled(_, signal, _) => die_by_signal(signal),
                 _ => continue,
             }
         }
@@ -273,7 +504,7 @@ mod linux {
         loop {
             match waitpid(child, None) {
                 Ok(WaitStatus::Exited(_, code)) => return code,
-                Ok(WaitStatus::Signaled(_, signal, _)) => return 128 + signal as i32,
+                Ok(WaitStatus::Signaled(_, signal, _)) => die_by_signal(signal),
                 Ok(_) => continue,
                 Err(_) => return 1,
             }
@@ -299,6 +530,11 @@ mod linux {
         if !args.workspace.is_dir() || !args.runtime_root.is_dir() {
             fail("workspace or runtime root does not exist");
         }
+        // Opened before the fork so the middle child can copy the runtime's
+        // /workspace files back to the host after the runtime exits (the
+        // host path is hidden inside the mount namespace). CLOEXEC keeps
+        // it out of the exec'd runtime.
+        let host_ws_fd = open_host_workspace(&args.workspace);
 
         match unsafe { fork() } {
             Ok(ForkResult::Parent { child }) => {
@@ -318,7 +554,15 @@ mod linux {
                 }
                 match unsafe { fork() } {
                     Ok(ForkResult::Parent { child: grandchild }) => {
-                        std::process::exit(wait_for_grandchild(grandchild));
+                        let code = wait_for_grandchild(grandchild);
+                        // The runtime is done; copy its /workspace files
+                        // back to the host before the namespace (and its
+                        // tmpfs) is torn down. Best-effort: never changes
+                        // the exit code.
+                        if let Some(fd) = host_ws_fd {
+                            copy_workspace_back(fd);
+                        }
+                        std::process::exit(code);
                     }
                     Ok(ForkResult::Child) => {
                         run_grandchild(&args, &limits);
@@ -369,6 +613,48 @@ mod linux {
 
     fn c_string(value: &std::ffi::OsStr) -> CString {
         CString::new(value.as_bytes()).unwrap_or_else(|_| CString::new("/bin/false").unwrap())
+    }
+
+    #[cfg(test)]
+    mod copy_back_tests {
+        use super::*;
+
+        #[test]
+        fn copy_back_copies_files_skips_symlinks_and_oversize() {
+            let base = std::env::temp_dir().join(format!(
+                "cortexenv-copyback-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let src = base.join("src");
+            let dst = base.join("dst");
+            fs::create_dir_all(src.join("sub")).unwrap();
+            fs::create_dir_all(&dst).unwrap();
+            fs::write(src.join("ok.txt"), b"hello").unwrap();
+            fs::write(src.join("sub").join("nested.txt"), b"nested").unwrap();
+            std::os::unix::fs::symlink(src.join("ok.txt"), src.join("link.txt")).unwrap();
+            let big = vec![0u8; (COPY_BACK_MAX_FILE_BYTES + 1) as usize];
+            fs::write(src.join("big.bin"), big).unwrap();
+            let dst_file = fs::File::open(&dst).unwrap();
+            let mut state = CopyBackState {
+                total: 0,
+                files: 0,
+                skipped: 0,
+            };
+            copy_dir_back(&src, dst_file.as_raw_fd(), 0, &mut state);
+            assert_eq!(fs::read_to_string(dst.join("ok.txt")).unwrap(), "hello");
+            assert_eq!(
+                fs::read_to_string(dst.join("sub").join("nested.txt")).unwrap(),
+                "nested"
+            );
+            assert!(!dst.join("link.txt").exists());
+            assert!(!dst.join("big.bin").exists());
+            assert_eq!(state.files, 2);
+            assert!(state.skipped >= 2);
+            fs::remove_dir_all(&base).unwrap();
+        }
     }
 }
 
@@ -524,7 +810,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn exit_code_mapping_covers_exit_and_signal() {
+    fn exit_code_mapping_returns_none_for_signal_death() {
         use nix::sys::signal::Signal;
         use nix::sys::wait::WaitStatus;
         use nix::unistd::Pid;
@@ -532,13 +818,15 @@ mod tests {
             linux::exit_code_for_status(WaitStatus::Exited(Pid::from_raw(1), 3)),
             Some(3)
         );
+        // A signal death has no exit code: the supervisor dies by the same
+        // signal instead (die_by_signal), so the caller observes None.
         assert_eq!(
             linux::exit_code_for_status(WaitStatus::Signaled(
                 Pid::from_raw(1),
                 Signal::SIGKILL,
                 false
             )),
-            Some(128 + 9)
+            None
         );
     }
 

@@ -93,7 +93,7 @@ The current adapters are not a complete hostile-code boundary. Python has an opt
 
 - **Public:** source code and documentation intentionally published in the repository. No credentials or user data.
 - **Internal:** service configuration, operational metrics, and non-sensitive audit metadata. Retain for 30 days by default.
-- **Confidential:** uploaded datasets, source code, stdout/stderr, generated artifacts, prompts, and model responses. Retain for 7 days by default, configurable downward by the operator and never extended by a client request without policy approval.
+- **Confidential:** uploaded datasets, source code, stdout/stderr, generated artifacts, prompts, and model responses. Retain for 30 days by default (jobs `CORTEXENV_JOB_RETENTION_DAYS`, artifacts `CORTEXENV_ARTIFACT_TTL_DAYS`; code defaults in `crates/sandbox-api/src/durable.rs`), configurable downward by the operator and never extended by a client request without policy approval. (Corrected in Phase 10: earlier drafts said 7 days, which never matched the code default.)
 - **Restricted:** credentials, signing keys, tokens, raw security findings, and host metadata. Never place these in job workspaces or artifacts; store only in an approved secret manager and redact from logs.
 
 Deletion must remove the job record, workspace, artifacts, and derived previews after the retention deadline or an authorized deletion request. Durable storage and deletion workers are Phase 5 work; until then, in-memory job state is lost on restart and must not be presented as durable retention.

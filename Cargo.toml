@@ -5,7 +5,7 @@ edition = "2021"
 license = "MIT"
 authors = ["Sandbox Team"]
 repository = "https://github.com/hidecard/CortexEnv"
-description = "Production-ready AI Sandbox Engine in Rust"
+description = "Fail-closed Rust sandbox engine for AI-generated code execution (not production-ready for hostile code)"
 
 [lib]
 path = "src/lib.rs"
@@ -28,7 +28,7 @@ edition = "2021"
 license = "MIT"
 authors = ["Sandbox Team"]
 repository = "https://github.com/hidecard/CortexEnv"
-description = "Production-ready AI Sandbox Engine in Rust"
+description = "Fail-closed Rust sandbox engine for AI-generated code execution (not production-ready for hostile code)"
 
 [workspace.dependencies]
 # Async runtime
@@ -52,8 +52,10 @@ anyhow = "1"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-opentelemetry = "0.27"
-opentelemetry-otlp = "0.27"
+# NOTE (Phase 7): opentelemetry / opentelemetry-otlp were removed — they
+# were declared but never used, and wiring OTLP needs opentelemetry_sdk
+# plus a gRPC transport with a collector to verify against. JSON logs +
+# Prometheus /metrics cover observability until a collector exists.
 metrics = "0.23"
 metrics-exporter-prometheus = "0.16"
 

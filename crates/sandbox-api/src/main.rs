@@ -1,17 +1,21 @@
 //! Standalone CortexEnv HTTP server.
 use anyhow::Result;
-use sandbox_api::server;
+use sandbox_api::{observability::init_logging, server};
 use sandbox_runtime::Runtime;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    let started = std::time::Instant::now();
+    init_logging();
     let address: SocketAddr = std::env::var("CORTEXENV_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(%address, "CortexEnv API server listening");
     let (app, state) = server(Arc::new(Runtime::default()));
+    let cold_start_ms = started.elapsed().as_millis() as u64;
+    state.metrics.set_cold_start_ms(cold_start_ms);
+    tracing::info!(cold_start_ms, "CortexEnv API router ready");
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;

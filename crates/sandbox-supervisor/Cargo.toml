@@ -14,5 +14,5 @@ sandbox-common = { path = "../sandbox-common" }
 sandbox-core = { path = "../sandbox-core" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-nix = { version = "0.29", features = ["process", "signal", "sched", "user"] }
+nix = { version = "0.29", features = ["fs", "process", "signal", "sched", "user"] }
 libc = "0.2"

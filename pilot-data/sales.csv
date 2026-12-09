@@ -1,0 +1,13 @@
+order_id,date,region,product,units,unit_price
+S001,2026-11-02,North,Widget A,10,25.00
+S002,2026-11-03,South,Widget B,5,40.00
+S003,2026-11-04,North,Widget B,8,40.00
+S004,2026-11-05,East,Widget A,12,25.00
+S005,2026-11-06,West,Widget C,3,120.00
+S006,2026-11-07,South,Widget A,20,25.00
+S007,2026-11-08,East,Widget C,2,120.00
+S008,2026-11-09,North,Widget C,4,120.00
+S009,2026-11-10,West,Widget A,7,25.00
+S010,2026-11-11,South,Widget C,6,120.00
+S011,2026-11-12,East,Widget B,9,40.00
+S012,2026-11-13,West,Widget B,11,40.00

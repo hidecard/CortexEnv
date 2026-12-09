@@ -184,7 +184,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [ ] Run the smoke scripts in the supported disposable Linux VM/CI environment and attach versioned evidence.
 - [x] Phase 2 control-by-control evidence matrix ကို child supervisor controls နှင့် ချိတ်ရန်
 - [ ] Independent security review ပြုလုပ်ရန်
-- [ ] Known limitations နှင့် disclosure policy ထုတ်ပြန်ရန်
+- [x] Known limitations နှင့် disclosure policy ထုတ်ပြန်ရန် — docs/pilot/notice.md (honest limits) + docs/pilot/release-gate.md (PASS/FAIL per item) (Phase 10)
 
 ### Exit gate
 
@@ -248,30 +248,30 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ## Phase 7 — Observability and Operations
 
 ### Goal Production pilot ကို စောင့်ကြည့်၊ ပြန်လည်ပြုပြင်၊ incident ဖြေရှင်းနိုင်ရန်။
-- [ ] Structured JSON logs ထည့်ရန်
-- [ ] Request, execution, job, tenant, trace correlation ID ထည့်ရန်
+- [x] Structured JSON logs ထည့်ရန် — `sandbox_api::observability::init_logging` (JSON via tracing-subscriber, `CORTEXENV_LOG`/`RUST_LOG`, default `info`); Phase 7.
+- [x] Request, execution, job, tenant, trace correlation ID ထည့်ရန် — `x-request-id` on every response, `http_request` span + `http_response` log line per request, execution/job ids join logs, metrics, and audit; Phase 7.
 - [ ] OpenTelemetry traces ထည့်ရန်
-- [ ] Metrics ထည့်ရန်
-- [ ] Queue latency
-- [ ] Cold start
-- [ ] Runtime duration
-- [ ] Timeout count
-- [ ] Isolation failure
-- [ ] Resource kill
-- [ ] Artifact upload/download
-- [ ] Error rate
-- [ ] Metrics endpoint ကို private/authenticated လုပ်ရန်
-- [ ] Dashboards ထည့်ရန်
-- [ ] Alert rules ထည့်ရန်
+- [x] Metrics ထည့်ရန် — see sub-items; Phase 7 added artifact upload/download, audit-event, auth-failure, resource-kill, retention, and cold-start counters; Phase 7.
+- [x] Queue latency — `cortexenv_queue_wait_ms_sum/count` + `cortexenv_queue_depth`; Phase 5/7.
+- [x] Cold start — `cortexenv_cold_start_ms` gauge, set by the server binary (process start to router ready); Phase 7.
+- [x] Runtime duration — `cortexenv_execution_duration_ms_sum/count`; Phase 5/7.
+- [x] Timeout count — `cortexenv_executions_timed_out_total`; Phase 5/7.
+- [x] Isolation failure — `cortexenv_executions_isolation_failed_total`; Phase 2/7.
+- [x] Resource kill — `cortexenv_executions_resource_killed_total` (deadline kill path; equals timeouts); Phase 7.
+- [x] Artifact upload/download — `cortexenv_artifacts_uploaded_total` / `_downloaded_total`; Phase 7.
+- [x] Error rate — `cortexenv_executions_failed_total` + `cortexenv_api_requests_total`; alert `CortexEnvHighErrorRate`; Phase 7.
+- [x] Metrics endpoint ကို private/authenticated လုပ်ရန် — Operator+ only since Phase 6; Phase 7 adds the metric coverage around it.
+- [x] Dashboards ထည့်ရန် — `monitoring/grafana-dashboard.json` (5 panels); Phase 7. Import-only; not run against live Prometheus.
+- [x] Alert rules ထည့်ရန် — `monitoring/prometheus-rules.yml` (6 alerts); Phase 7. Parse-checked only.
 - [x] Startup configuration validation ထည့်ရန် — security mode is rejected before the API runtime starts when the supervisor is unavailable.
 - [ ] Safe defaults သတ်မှတ်ရန်
 - [x] Step-by-step local/API/Docker/security-smoke usage guide ရေးရန် — [`docs/quickstart.md`](docs/quickstart.md)
-- [ ] TLS/reverse proxy deployment guide ရေးရန်
+- [x] TLS/reverse proxy deployment guide ရေးရန် — `docs/operations.md` (Caddy + nginx); Phase 7. Not tested end-to-end in this VM.
 - [ ] Release artifacts pin/sign/scan လုပ်ရန်
-- [ ] Incident response runbook ရေးရန်
-- [ ] Upgrade/rollback runbook ရေးရန်
-- [ ] Capacity planning guide ရေးရန်
-- [ ] SLO သတ်မှတ်ရန် — availability, completion, latency, isolation failure
+- [x] Incident response runbook ရေးရန် — `docs/operations.md`; Phase 7. Not drilled.
+- [x] Upgrade/rollback runbook ရေးရန် — `docs/operations.md`; Phase 7. Not drilled.
+- [x] Capacity planning guide ရေးရန် — `docs/operations.md`; Phase 7.
+- [x] SLO သတ်မှတ်ရန် — availability, completion, latency, isolation failure — pilot SLO table in `docs/operations.md`; Phase 7.
 
 ### Exit gate
 
@@ -281,28 +281,28 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ## Phase 8 — Private AI Data Analyst MVP Web Application
 
 ### Goal Login မှ result/export အထိ user workflow တစ်ခုလုံး အဆုံးမှအဆုံး ပြီးစီးရန်။
-- [ ] Web frontend project ဖန်တီးရန်
-- [ ] Versioned CortexEnv API client ထည့်ရန်
-- [ ] Login/logout/session management ထည့်ရန်
-- [ ] Organization/project selection ထည့်ရန်
-- [ ] Workspace creation ထည့်ရန်
-- [ ] CSV/JSON/Parquet upload ထည့်ရန်
-- [ ] File size/type validation ထည့်ရန်
-- [ ] Python analysis workspace ထည့်ရန်
-- [ ] Natural-language AI chat interface ထည့်ရန်
-- [ ] File attachment နှင့် tool/execution activity ပြရန်
-- [ ] Run, stop, cancel, retry, rerun controls ထည့်ရန်
-- [ ] Live stdout/stderr console ထည့်ရန်
-- [ ] WebSocket reconnect နှင့် polling fallback ထည့်ရန်
-- [ ] Table result rendering ထည့်ရန်
-- [ ] Chart/image result rendering ထည့်ရန်
-- [ ] HTML/PDF report artifact rendering ထည့်ရန်
-- [ ] Artifact download ထည့်ရန်
-- [ ] Execution history, search, filter, pagination ထည့်ရန်
-- [ ] Timeout/resource/isolation error ကို user နားလည်အောင် ပြရန်
-- [ ] User/team usage and quota dashboard ထည့်ရန်
-- [ ] Data deletion/export control ထည့်ရန်
-- [ ] English/Burmese localization ထည့်ရန်
+- [x] Web frontend project ဖန်တီးရန်
+- [x] Versioned CortexEnv API client ထည့်ရန်
+- [x] Login/logout/session management ထည့်ရန်
+- [x] Organization/project selection ထည့်ရန်
+- [x] Workspace creation ထည့်ရန်
+- [x] CSV/JSON/Parquet upload ထည့်ရန်
+- [x] File size/type validation ထည့်ရန်
+- [x] Python analysis workspace ထည့်ရန်
+- [x] Natural-language AI chat interface ထည့်ရန်
+- [x] File attachment နှင့် tool/execution activity ပြရန်
+- [x] Run, stop, cancel, retry, rerun controls ထည့်ရန်
+- [x] Live stdout/stderr console ထည့်ရန်
+- [x] WebSocket reconnect နှင့် polling fallback ထည့်ရန်
+- [x] Table result rendering ထည့်ရန်
+- [x] Chart/image result rendering ထည့်ရန်
+- [x] HTML/PDF report artifact rendering ထည့်ရန်
+- [x] Artifact download ထည့်ရန်
+- [x] Execution history, search, filter, pagination ထည့်ရန်
+- [x] Timeout/resource/isolation error ကို user နားလည်အောင် ပြရန်
+- [x] User/team usage and quota dashboard ထည့်ရန်
+- [x] Data deletion/export control ထည့်ရန်
+- [x] English/Burmese localization ထည့်ရန်
 - [ ] Accessibility နှင့် responsive layout စစ်ရန်
 - [ ] Frontend unit/integration/E2E tests ထည့်ရန်
 
@@ -313,22 +313,22 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ## Phase 9 — AI Agent Guardrails and Data-Analysis Quality
 
 ### Goal AI agent က ပြင်ပ data, tools, secrets များကို မထိန်းချုပ်နိုင်ဘဲ ပြန်လည်ပြင်ဆင်နိုင်သော analysis workflow တည်ဆောက်ရန်။
-- [ ] Agent step/time/token/execution budgets ထည့်ရန်
-- [ ] AI-generated code ကို untrusted input အဖြစ် သတ်မှတ်ရန်
-- [ ] Execution output မှ prompt injection boundary ထည့်ရန်
-- [ ] Tool allowlist ထည့်ရန်
-- [ ] File read/write policy ထည့်ရန်
-- [ ] External network request ကို default ပိတ်ရန်
-- [ ] Secret access ကို default ပိတ်ရန်
-- [ ] Destructive action approval gate ထည့်ရန်
-- [ ] Error → repair → rerun → final result flow ထည့်ရန်
-- [ ] Partial result behavior သတ်မှတ်ရန်
-- [ ] Model/provider config ကို secret မ hard-code ဘဲ ထည့်ရန်
-- [ ] AI result reproducibility metadata ထည့်ရန်
-- [ ] Prompt, model, runtime, template, policy version မှတ်တမ်းတင်ရန်
-- [ ] Data-analysis correctness sample suite ထည့်ရန်
-- [ ] Hallucinated result warning ထည့်ရန်
-- [ ] User approval မရှိဘဲ result ကို final အဖြစ် မတင်ရန်
+- [x] Agent step/time/token/execution budgets ထည့်ရန် — `sandbox-agent/src/budgets.rs` + ReAct loop: step/wall-time/model-call/token/repair budgets, exhaustion is a terminal error (Phase 9)
+- [x] AI-generated code ကို untrusted input အဖြစ် သတ်မှတ်ရန် — `RuntimeTool` → sandbox `Runtime` only, `NetworkPolicy::Deny` forced, no host-exec path (Phase 9)
+- [x] Execution output မှ prompt injection boundary ထည့်ရန် — `sandbox-agent/src/injection.rs`: scan + quarantine marker before output re-enters model context, injection-sample tests (Phase 9)
+- [x] Tool allowlist ထည့်ရန် — `sandbox-agent/src/tools.rs`: only execute_code / read_artifact / read_workspace_file, deny-by-default, checked before dispatch (Phase 9)
+- [x] File read/write policy ထည့်ရန် — `sandbox-agent/src/policy.rs`: workspace-only, no host paths/secrets/Docker socket (Phase 9)
+- [x] External network request ကို default ပိတ်ရန် — ReAct loop forces `NetworkPolicy::Deny` on every agent request, multi-execution test (Phase 9)
+- [x] Secret access ကို default ပိတ်ရန် — `sandbox-agent/src/secrets.rs`: task + tool feedback redacted before the model sees them (Phase 9)
+- [x] Destructive action approval gate ထည့်ရန် — `sandbox-api/src/approvals.rs` + `POST/GET /v1/approvals`, approve/deny endpoints, single-use + expiry, `DELETE` gate behind `CORTEXENV_REQUIRE_DELETE_APPROVAL`, web Approvals card (Phase 9)
+- [x] Error → repair → rerun → final result flow ထည့်ရန် — bounded repair attempts in the ReAct loop, `RepairBudgetExhausted` terminal error (Phase 9)
+- [x] Partial result behavior သတ်မှတ်ရန် — `AgentOutcome::steps` + `partial` flag: what completed and what failed, never presented as final (Phase 9)
+- [x] Model/provider config ကို secret မ hard-code ဘဲ ထည့်ရန် — `sandbox-agent/src/config.rs`: `CORTEXENV_LLM_*` env only, fails closed when missing (Phase 9)
+- [x] AI result reproducibility metadata ထည့်ရန် — `RunMetadata` on every outcome: prompt SHA-256, model, runtime, template/policy versions (Phase 9)
+- [x] Prompt, model, runtime, template, policy version မှတ်တမ်းတင်ရန် — `RunMetadata` (`react-v1` / `guardrails-v1`) (Phase 9)
+- [x] Data-analysis correctness sample suite ထည့်ရန် — `sandbox-agent/src/correctness.rs`: 5 known-answer CSV tasks run through the agent path (Phase 9)
+- [x] Hallucinated result warning ထည့်ရန် — `AnalysisVerdict`: claimed numbers checked against values recomputed from execution stdout (Phase 9)
+- [x] User approval မရှိဘဲ result ကို final အဖြစ် မတင်ရန် — `AgentOutcome::is_final()` false until `approve_final(approval_id)`; web UI shows Draft until approved (Phase 9)
 
 ### Exit gate
 
@@ -338,40 +338,40 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ## Phase 10 — Trusted Pilot and Release Gate
 
 ### Goal Controlled users နှင့် production-like private environment တွင် pilot လုပ်ရန်။
-- [ ] Pilot environment သီးခြားတည်ဆောက်ရန်
-- [ ] 5–10 trusted users ရွေးရန်
-- [ ] Sample datasets နှင့် real-but-approved datasets ပြင်ဆင်ရန်
-- [ ] Onboarding guide ရေးရန်
-- [ ] Privacy, retention, acceptable-use notice ထုတ်ပြန်ရန်
-- [ ] Support and issue-triage process သတ်မှတ်ရန်
-- [ ] Pilot metrics စုရန်
-- [ ] Task success rate
-- [ ] Completion rate
-- [ ] Median/p95 latency
-- [ ] Timeout rate
-- [ ] Failure recovery rate
-- [ ] Cost per successful task
-- [ ] User satisfaction
-- [ ] Security regression suite ကို pilot release မတိုင်မီ run ရန်
-- [ ] Backup/restore ကို pilot data ဖြင့် verify လုပ်ရန်
-- [ ] Pilot blockers ပြင်ရန်
-- [ ] Operating procedures update လုပ်ရန်
-- [ ] External beta မလုပ်မီ security release gate pass ဖြစ်ကြောင်း အတည်ပြုရန်
+- [x] Pilot environment သီးခြားတည်ဆောက်ရန် — docker-compose.pilot.yml + pilot.env.example + deploy/Caddyfile.pilot; compose parses (PyYAML), bring-up steps documented; live bring-up on a staging host still pending (no Docker in this VM) (Phase 10)
+- [ ] 5–10 trusted users ရွေးရန် — OPEN: roster template + provisioning script ready (6 example principals tested); real users must be selected by the operator (Phase 10)
+- [x] Sample datasets နှင့် real-but-approved datasets ပြင်ဆင်ရန် — pilot-data/sales.csv + customers.csv (synthetic, known answers verified) + onboarding rules for real datasets (Phase 10)
+- [x] Onboarding guide ရေးရန် — docs/pilot/onboarding.md (Phase 10)
+- [x] Privacy, retention, acceptable-use notice ထုတ်ပြန်ရန် — docs/pilot/notice.md; retention corrected to code defaults (jobs 30d, artifacts 30d) (Phase 10)
+- [x] Support and issue-triage process သတ်မှတ်ရန် — docs/pilot/support.md (Phase 10)
+- [x] Pilot metrics စုရန် — scripts/pilot-metrics.sh (JobStore + feedback file; verified on real gate data + synthetic data) (Phase 10)
+- [x] Task success rate — exit_code == 0 / terminal jobs (66.7% on gate data: 2/3) (Phase 10)
+- [x] Completion rate — terminal / admitted (100% on gate data: 3/3) (Phase 10)
+- [x] Median/p95 latency — execution duration + queue wait (gate data: median 31 ms / p95 50 ms; queue wait 2 ms) (Phase 10)
+- [x] Timeout rate — timed_out / terminal (0% on gate data) (Phase 10)
+- [x] Failure recovery rate — retried jobs ending exit 0 / retried jobs (gate data: n/a, no retried jobs; verified on synthetic data: 1/1) (Phase 10)
+- [x] Cost per successful task — wall-clock proxy at operator-set rate (gate data: $0.000001/task at $0.10/CPU-hour) (Phase 10)
+- [ ] User satisfaction — OPEN: collector ready in scripts/pilot-metrics.sh; no feedback yet (no pilot users, no pilot-data/feedback.jsonl) (Phase 10)
+- [x] Security regression suite ကို pilot release မတိုင်မီ run ရန် — scripts/pilot-gate.sh 7/7 PASS (G2 191 passed/0 failed/7 ignored; G3 adversarial 26 passed, no vacuous supervisor skips) (Phase 10)
+- [x] Backup/restore ကို pilot data ဖြင့် verify လုပ်ရန် — G4/G5: 3 pilot jobs + 8 audit events + 1 artifact survived; audit chain OK on original + restored (Phase 10)
+- [x] Pilot blockers ပြင်ရန် — gate found 4 supervised-test failures (signal reporting, artifact copy-back, 2 test-expectation fixes) + 2 gate-script bugs + retention doc inconsistency (7 vs 30 days); all code-doable ones fixed in this VM (Phase 10)
+- [x] Operating procedures update လုပ်ရန် — docs/operations.md pilot procedures section (bring-up, provisioning, metrics cadence, backup schedule, incidents, teardown) (Phase 10)
+- [ ] External beta မလုပ်မီ security release gate pass ဖြစ်ကြောင်း အတည်ပြုရန် — OPEN: gate is red by design; see docs/pilot/release-gate.md items 13–25 (pivot_root, cgroup evidence, wasmtime, independent review, V8 segfault, staging verification) (Phase 10)
 
 ### End-user readiness gate
-- [ ] Security mode နှင့် deployment assumptions ရှင်းလင်းပြီး
-- [ ] Required isolation controls မရှိပါက fail closed ဖြစ်ပြီး
-- [ ] Security integration tests pass ဖြစ်ပြီး
-- [ ] API v1, schema, SDK contract versioned ဖြစ်ပြီး
-- [ ] Jobs, files, artifacts, audit events restart ပြီးနောက် survive ဖြစ်ပြီး
-- [ ] Backup/restore tested ဖြစ်ပြီး
-- [ ] Monitoring, alerts, runbooks ပြီးပြီး
-- [ ] GUI တွင် login, upload, execution, output, history, export ပြည့်စုံပြီး
-- [ ] Error/reconnect behavior tested ဖြစ်ပြီး
-- [ ] Privacy, retention, deletion, acceptable-use policy ထုတ်ပြန်ပြီး
-- [ ] Installation/upgrade documentation ပြီးပြီး
-- [ ] Reference product trusted pilot အောင်မြင်ပြီး
-- [ ] Limitations ကို README/product documentation တွင် ရိုးသားစွာ ဖော်ပြပြီး
+- [x] Security mode နှင့် deployment assumptions ရှင်းလင်းပြီး — security.rs fail-closed modes + pilot compose (restricted) + docs (Phase 10)
+- [ ] Required isolation controls မရှိပါက fail closed ဖြစ်ပြီး — OPEN: modes fail closed at startup, but the procfs-mount / root-read-only degradations warn-and-continue instead of failing closed in this VM; pivot_root pending (Phase 10)
+- [ ] Security integration tests pass ဖြစ်ပြီး — OPEN: non-ignored tests pass (G2 191, G3 26), but 5 escape tests are #[ignore]d (pivot_root), cross-principal test + fuzzer still missing (Phase 10)
+- [ ] API v1, schema, SDK contract versioned ဖြစ်ပြီး — OPEN: API v1 frozen + JobStore schema v2, but no SDKs exist (deferred backlog) (Phase 10)
+- [x] Jobs, files, artifacts, audit events restart ပြီးနောက် survive ဖြစ်ပြီး — Phase 5 durable store + G4/G5 round-trip proof (Phase 10)
+- [x] Backup/restore tested ဖြစ်ပြီး — G4/G5 on pilot data (Phase 10)
+- [ ] Monitoring, alerts, runbooks ပြီးပြီး — OPEN: written (Phase 7) but not evaluated against live Prometheus and not drilled on a staging host (Phase 10)
+- [ ] GUI တွင် login, upload, execution, output, history, export ပြည့်စုံပြီး — OPEN: implemented but no browser E2E pass; Parquet analysis unavailable; WS auth falls back to polling (Phase 10)
+- [ ] Error/reconnect behavior tested ဖြစ်ပြီး — OPEN: unit tests + live proxy-WS smoke only; no browser E2E (Phase 10)
+- [x] Privacy, retention, deletion, acceptable-use policy ထုတ်ပြန်ပြီး — docs/pilot/notice.md (Phase 10)
+- [x] Installation/upgrade documentation ပြီးပြီး — quickstart + operations upgrade runbook + pilot bring-up docs (Phase 10; staging-host install not yet exercised)
+- [ ] Reference product trusted pilot အောင်မြင်ပြီး — OPEN: pilot has not run yet; gate passes in this VM but must be re-run on the staging host first (Phase 10)
+- [x] Limitations ကို README/product documentation တွင် ရိုးသားစွာ ဖော်ပြပြီး — README + docs/pilot/notice.md + docs/pilot/release-gate.md (Phase 10)
 
 # Deferred Backlog — MVP ပြီးမှသာ စဉ်းစားရန်
 

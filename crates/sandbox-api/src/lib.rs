@@ -2,12 +2,16 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+/// Destructive-action approval gate (Phase 9).
+pub mod approvals;
 /// Append-only audit log with a hash chain (Phase 6).
 pub mod audit;
 /// Principal model, roles, and credential sources (Phase 6).
 pub mod auth;
 /// Durable job records, artifacts, and data-directory lifecycle (Phase 5).
 pub mod durable;
+/// Observability: structured JSON logs and request correlation (Phase 7).
+pub mod observability;
 /// Secret redaction for server logs, audit details, and errors (Phase 6).
 pub mod redact;
 
@@ -42,6 +46,7 @@ use std::{
 };
 use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
 
+use crate::approvals::{ApprovalRecord, ApprovalStore, DestructiveAction};
 use crate::audit::{kinds as audit_kinds, AuditLog};
 use crate::auth::{key_matches, load_principals_file, JwtClaims, Principal, Role};
 use crate::durable::{
@@ -114,6 +119,13 @@ pub struct AppState {
     principal_request_rate_limiter: Arc<PrincipalRequestRateLimiter>,
     /// Append-only audit log.
     pub audit: Arc<AuditLog>,
+    /// Destructive-action approval records (Phase 9). In-memory only:
+    /// a restart drops pending approvals, which fails closed.
+    pub approvals: Arc<ApprovalStore>,
+    /// When true, deleting a job requires an approved approval id in
+    /// the `X-Approval-Id` header (`CORTEXENV_REQUIRE_DELETE_APPROVAL`).
+    /// Off by default so the Phase 8 history flow keeps working.
+    pub require_delete_approval: Arc<std::sync::atomic::AtomicBool>,
     /// Principals-file API-key entries (key, principal).
     principals: Arc<Vec<(String, Principal)>>,
     /// Principals already seen in this process (for first-login audit).
@@ -137,6 +149,25 @@ impl AppState {
     /// Close the job queue to new submissions.
     pub fn close_queue(&self) {
         self.queue_closed.store(true, Ordering::Relaxed);
+    }
+
+    /// Append one audit event and count it in the metrics. All audit
+    /// writes in handlers go through here so `cortexenv_audit_events_total`
+    /// stays in sync with the log (Phase 7). The `server.start` event in
+    /// `router_with_options` predates the state in one path and increments
+    /// the counter directly instead.
+    pub fn record_audit(
+        &self,
+        actor: &str,
+        org: Option<&str>,
+        event: &str,
+        job_id: Option<Uuid>,
+        artifact: Option<&str>,
+        detail: Option<String>,
+    ) {
+        self.audit
+            .append(actor, org, event, job_id, artifact, detail);
+        self.metrics.record_audit_event();
     }
 }
 
@@ -416,6 +447,31 @@ pub struct ApiMetrics {
     jobs_stored: AtomicU64,
     /// Last observed in-flight execution count (gauge).
     jobs_in_flight: AtomicU64,
+    /// Artifacts uploaded through `POST /v1/executions/:id/artifacts`.
+    artifacts_uploaded_total: AtomicU64,
+    /// Artifacts downloaded through `GET /v1/artifacts/:sha256`.
+    artifacts_downloaded_total: AtomicU64,
+    /// Audit events appended (Phase 6 log); counts every event, including
+    /// `server.start` and auth events.
+    audit_events_total: AtomicU64,
+    /// Authentication rejections (401) from the auth middleware.
+    auth_failures_total: AtomicU64,
+    /// Executions terminated by the deadline/resource kill path. This
+    /// counts `timed_out` results: the process group is killed when the
+    /// deadline fires, so a timeout *is* a resource kill here. There is
+    /// no separate OOM signal in `ExecutionResult`.
+    executions_resource_killed_total: AtomicU64,
+    /// Terminal jobs deleted by retention sweeps (cumulative).
+    retention_jobs_deleted_total: AtomicU64,
+    /// Expired artifacts deleted by retention sweeps (cumulative).
+    retention_artifacts_deleted_total: AtomicU64,
+    /// Process cold-start time in milliseconds: binary start to the API
+    /// router being ready (set once by `main`; 0 when unset).
+    cold_start_ms: AtomicU64,
+    /// Destructive-action approvals requested (Phase 9).
+    approvals_requested_total: AtomicU64,
+    /// Destructive actions blocked for lack of approval (Phase 9).
+    approvals_blocked_total: AtomicU64,
 }
 
 impl ApiMetrics {
@@ -435,6 +491,10 @@ impl ApiMetrics {
             .fetch_add(1, Ordering::Relaxed);
         if result.timed_out {
             self.executions_timed_out_total
+                .fetch_add(1, Ordering::Relaxed);
+            // Deadline expiry kills the child process group (see
+            // `executions_resource_killed_total`).
+            self.executions_resource_killed_total
                 .fetch_add(1, Ordering::Relaxed);
         } else {
             self.executions_completed_total
@@ -459,6 +519,38 @@ impl ApiMetrics {
     fn record_queue_rejected(&self) {
         self.queue_rejected_total.fetch_add(1, Ordering::Relaxed);
     }
+    fn record_artifact_uploaded(&self) {
+        self.artifacts_uploaded_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_artifact_downloaded(&self) {
+        self.artifacts_downloaded_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_audit_event(&self) {
+        self.audit_events_total.fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_auth_failure(&self) {
+        self.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_retention_swept(&self, jobs: u64, artifacts: u64) {
+        self.retention_jobs_deleted_total
+            .fetch_add(jobs, Ordering::Relaxed);
+        self.retention_artifacts_deleted_total
+            .fetch_add(artifacts, Ordering::Relaxed);
+    }
+    fn record_approval_requested(&self) {
+        self.approvals_requested_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_approval_blocked(&self) {
+        self.approvals_blocked_total.fetch_add(1, Ordering::Relaxed);
+    }
+    /// Set the cold-start gauge (milliseconds from process start until
+    /// the router is ready). Called once by the binary entrypoint.
+    pub fn set_cold_start_ms(&self, ms: u64) {
+        self.cold_start_ms.store(ms, Ordering::Relaxed);
+    }
     fn record_queue_wait_ms(&self, wait_ms: u64) {
         self.queue_wait_ms_sum.fetch_add(wait_ms, Ordering::Relaxed);
         self.queue_wait_ms_count.fetch_add(1, Ordering::Relaxed);
@@ -472,8 +564,8 @@ impl ApiMetrics {
     }
     fn render(&self) -> String {
         format!(
-            "# HELP cortexenv_api_requests_total Total API requests.\n# TYPE cortexenv_api_requests_total counter\ncortexenv_api_requests_total {}\n# HELP cortexenv_executions_started_total Total executions started.\n# TYPE cortexenv_executions_started_total counter\ncortexenv_executions_started_total {}\n# HELP cortexenv_executions_completed_total Total executions completed.\n# TYPE cortexenv_executions_completed_total counter\ncortexenv_executions_completed_total {}\n# HELP cortexenv_executions_failed_total Total executions that failed.\n# TYPE cortexenv_executions_failed_total counter\ncortexenv_executions_failed_total {}\n# HELP cortexenv_executions_timed_out_total Total executions that timed out.\n# TYPE cortexenv_executions_timed_out_total counter\ncortexenv_executions_timed_out_total {}\n# HELP cortexenv_executions_cancelled_total Total executions cancelled.\n# TYPE cortexenv_executions_cancelled_total counter\ncortexenv_executions_cancelled_total {}\n# HELP cortexenv_executions_retried_total Total transient-failure retries.\n# TYPE cortexenv_executions_retried_total counter\ncortexenv_executions_retried_total {}\n# HELP cortexenv_executions_isolation_failed_total Total executions that failed at isolation setup.\n# TYPE cortexenv_executions_isolation_failed_total counter\ncortexenv_executions_isolation_failed_total {}\n# HELP cortexenv_queue_rejected_total Total submissions rejected because the job queue was full.\n# TYPE cortexenv_queue_rejected_total counter\ncortexenv_queue_rejected_total {}\n# HELP cortexenv_queue_wait_ms_sum Sum of queue wait times in milliseconds.\n# TYPE cortexenv_queue_wait_ms_sum counter\ncortexenv_queue_wait_ms_sum {}\n# HELP cortexenv_queue_wait_ms_count Number of queue wait observations.\n# TYPE cortexenv_queue_wait_ms_count counter\ncortexenv_queue_wait_ms_count {}\n# HELP cortexenv_execution_duration_ms_sum Sum of execution durations in milliseconds.\n# TYPE cortexenv_execution_duration_ms_sum counter\ncortexenv_execution_duration_ms_sum {}\n# HELP cortexenv_execution_duration_ms_count Number of completed execution duration observations.\n# TYPE cortexenv_execution_duration_ms_count counter\ncortexenv_execution_duration_ms_count {}\n# HELP cortexenv_queue_depth Jobs waiting in the queue.\n# TYPE cortexenv_queue_depth gauge\ncortexenv_queue_depth {}\n# HELP cortexenv_worker_heartbeat_age_seconds Age of the freshest worker heartbeat.\n# TYPE cortexenv_worker_heartbeat_age_seconds gauge\ncortexenv_worker_heartbeat_age_seconds {}\n# HELP cortexenv_jobs_stored Jobs currently stored.\n# TYPE cortexenv_jobs_stored gauge\ncortexenv_jobs_stored {}\n# HELP cortexenv_jobs_in_flight Jobs currently executing.\n# TYPE cortexenv_jobs_in_flight gauge\ncortexenv_jobs_in_flight {}\n",
-            self.requests_total.load(Ordering::Relaxed), self.executions_started_total.load(Ordering::Relaxed), self.executions_completed_total.load(Ordering::Relaxed), self.executions_failed_total.load(Ordering::Relaxed), self.executions_timed_out_total.load(Ordering::Relaxed), self.executions_cancelled_total.load(Ordering::Relaxed), self.executions_retried_total.load(Ordering::Relaxed), self.executions_isolation_failed_total.load(Ordering::Relaxed), self.queue_rejected_total.load(Ordering::Relaxed), self.queue_wait_ms_sum.load(Ordering::Relaxed), self.queue_wait_ms_count.load(Ordering::Relaxed), self.execution_duration_ms_sum.load(Ordering::Relaxed), self.execution_duration_ms_count.load(Ordering::Relaxed), self.queue_depth.load(Ordering::Relaxed), self.worker_heartbeat_age_seconds.load(Ordering::Relaxed), self.jobs_stored.load(Ordering::Relaxed), self.jobs_in_flight.load(Ordering::Relaxed)
+            "# HELP cortexenv_api_requests_total Total API requests.\n# TYPE cortexenv_api_requests_total counter\ncortexenv_api_requests_total {}\n# HELP cortexenv_executions_started_total Total executions started.\n# TYPE cortexenv_executions_started_total counter\ncortexenv_executions_started_total {}\n# HELP cortexenv_executions_completed_total Total executions completed.\n# TYPE cortexenv_executions_completed_total counter\ncortexenv_executions_completed_total {}\n# HELP cortexenv_executions_failed_total Total executions that failed.\n# TYPE cortexenv_executions_failed_total counter\ncortexenv_executions_failed_total {}\n# HELP cortexenv_executions_timed_out_total Total executions that timed out.\n# TYPE cortexenv_executions_timed_out_total counter\ncortexenv_executions_timed_out_total {}\n# HELP cortexenv_executions_cancelled_total Total executions cancelled.\n# TYPE cortexenv_executions_cancelled_total counter\ncortexenv_executions_cancelled_total {}\n# HELP cortexenv_executions_retried_total Total transient-failure retries.\n# TYPE cortexenv_executions_retried_total counter\ncortexenv_executions_retried_total {}\n# HELP cortexenv_executions_isolation_failed_total Total executions that failed at isolation setup.\n# TYPE cortexenv_executions_isolation_failed_total counter\ncortexenv_executions_isolation_failed_total {}\n# HELP cortexenv_queue_rejected_total Total submissions rejected because the job queue was full.\n# TYPE cortexenv_queue_rejected_total counter\ncortexenv_queue_rejected_total {}\n# HELP cortexenv_queue_wait_ms_sum Sum of queue wait times in milliseconds.\n# TYPE cortexenv_queue_wait_ms_sum counter\ncortexenv_queue_wait_ms_sum {}\n# HELP cortexenv_queue_wait_ms_count Number of queue wait observations.\n# TYPE cortexenv_queue_wait_ms_count counter\ncortexenv_queue_wait_ms_count {}\n# HELP cortexenv_execution_duration_ms_sum Sum of execution durations in milliseconds.\n# TYPE cortexenv_execution_duration_ms_sum counter\ncortexenv_execution_duration_ms_sum {}\n# HELP cortexenv_execution_duration_ms_count Number of completed execution duration observations.\n# TYPE cortexenv_execution_duration_ms_count counter\ncortexenv_execution_duration_ms_count {}\n# HELP cortexenv_queue_depth Jobs waiting in the queue.\n# TYPE cortexenv_queue_depth gauge\ncortexenv_queue_depth {}\n# HELP cortexenv_worker_heartbeat_age_seconds Age of the freshest worker heartbeat.\n# TYPE cortexenv_worker_heartbeat_age_seconds gauge\ncortexenv_worker_heartbeat_age_seconds {}\n# HELP cortexenv_jobs_stored Jobs currently stored.\n# TYPE cortexenv_jobs_stored gauge\ncortexenv_jobs_stored {}\n# HELP cortexenv_jobs_in_flight Jobs currently executing.\n# TYPE cortexenv_jobs_in_flight gauge\ncortexenv_jobs_in_flight {}\n# HELP cortexenv_artifacts_uploaded_total Artifacts uploaded.\n# TYPE cortexenv_artifacts_uploaded_total counter\ncortexenv_artifacts_uploaded_total {}\n# HELP cortexenv_artifacts_downloaded_total Artifacts downloaded.\n# TYPE cortexenv_artifacts_downloaded_total counter\ncortexenv_artifacts_downloaded_total {}\n# HELP cortexenv_audit_events_total Audit events appended.\n# TYPE cortexenv_audit_events_total counter\ncortexenv_audit_events_total {}\n# HELP cortexenv_auth_failures_total Authentication rejections (401).\n# TYPE cortexenv_auth_failures_total counter\ncortexenv_auth_failures_total {}\n# HELP cortexenv_executions_resource_killed_total Executions terminated by the deadline/resource kill path.\n# TYPE cortexenv_executions_resource_killed_total counter\ncortexenv_executions_resource_killed_total {}\n# HELP cortexenv_retention_jobs_deleted_total Terminal jobs deleted by retention sweeps.\n# TYPE cortexenv_retention_jobs_deleted_total counter\ncortexenv_retention_jobs_deleted_total {}\n# HELP cortexenv_retention_artifacts_deleted_total Expired artifacts deleted by retention sweeps.\n# TYPE cortexenv_retention_artifacts_deleted_total counter\ncortexenv_retention_artifacts_deleted_total {}\n# HELP cortexenv_cold_start_ms Process cold-start time in milliseconds (0 when unset).\n# TYPE cortexenv_cold_start_ms gauge\ncortexenv_cold_start_ms {}\n# HELP cortexenv_approvals_requested_total Destructive-action approvals requested.\n# TYPE cortexenv_approvals_requested_total counter\ncortexenv_approvals_requested_total {}\n# HELP cortexenv_approvals_blocked_total Destructive actions blocked for lack of approval.\n# TYPE cortexenv_approvals_blocked_total counter\ncortexenv_approvals_blocked_total {}\n",
+            self.requests_total.load(Ordering::Relaxed), self.executions_started_total.load(Ordering::Relaxed), self.executions_completed_total.load(Ordering::Relaxed), self.executions_failed_total.load(Ordering::Relaxed), self.executions_timed_out_total.load(Ordering::Relaxed), self.executions_cancelled_total.load(Ordering::Relaxed), self.executions_retried_total.load(Ordering::Relaxed), self.executions_isolation_failed_total.load(Ordering::Relaxed), self.queue_rejected_total.load(Ordering::Relaxed), self.queue_wait_ms_sum.load(Ordering::Relaxed), self.queue_wait_ms_count.load(Ordering::Relaxed), self.execution_duration_ms_sum.load(Ordering::Relaxed), self.execution_duration_ms_count.load(Ordering::Relaxed), self.queue_depth.load(Ordering::Relaxed), self.worker_heartbeat_age_seconds.load(Ordering::Relaxed), self.jobs_stored.load(Ordering::Relaxed), self.jobs_in_flight.load(Ordering::Relaxed), self.artifacts_uploaded_total.load(Ordering::Relaxed), self.artifacts_downloaded_total.load(Ordering::Relaxed), self.audit_events_total.load(Ordering::Relaxed), self.auth_failures_total.load(Ordering::Relaxed), self.executions_resource_killed_total.load(Ordering::Relaxed), self.retention_jobs_deleted_total.load(Ordering::Relaxed), self.retention_artifacts_deleted_total.load(Ordering::Relaxed), self.cold_start_ms.load(Ordering::Relaxed), self.approvals_requested_total.load(Ordering::Relaxed), self.approvals_blocked_total.load(Ordering::Relaxed)
         )
     }
 }
@@ -785,6 +877,12 @@ fn router_with_options(
             PRINCIPAL_BUCKET_CLEANUP_INTERVAL,
         )),
         audit: Arc::clone(&audit),
+        approvals: Arc::new(ApprovalStore::new()),
+        require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(
+            std::env::var("CORTEXENV_REQUIRE_DELETE_APPROVAL")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+        )),
         principals,
         seen_principals: Arc::new(dashmap::DashSet::new()),
     };
@@ -807,6 +905,7 @@ fn router_with_options(
             max_concurrent_executions,
         )),
     );
+    state.metrics.record_audit_event();
     spawn_job_dispatcher(Arc::clone(&state), job_rx);
     if data_dir.is_some() {
         spawn_retention_sweeper(Arc::clone(&state));
@@ -830,8 +929,16 @@ fn router_with_options(
         .route("/v1/executions/:id/artifacts", post(upload_artifact))
         .route("/v1/artifacts/:sha256", get(download_artifact))
         .route("/v1/audit", get(list_audit))
+        .route("/v1/approvals", post(create_approval).get(list_approvals))
+        .route("/v1/approvals/:id", get(get_approval))
+        .route("/v1/approvals/:id/approve", post(approve_approval))
+        .route("/v1/approvals/:id/deny", post(deny_approval))
         .route("/v1/stream", get(stream))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BYTES))
+        // Trace middleware runs inside the request-id layers (earlier
+        // .layer() calls are inner, so they execute after the id is set)
+        // and logs one JSON line per request with its correlation id.
+        .layer(middleware::from_fn(crate::observability::trace_requests))
         .layer(PropagateRequestIdLayer::new(REQUEST_ID_HEADER.clone()))
         .layer(SetRequestIdLayer::new(
             REQUEST_ID_HEADER.clone(),
@@ -902,6 +1009,9 @@ fn spawn_retention_sweeper(state: Arc<AppState>) {
             let (jobs, artifacts) = state
                 .jobs
                 .sweep(configured_retention_days(), configured_artifact_ttl_days());
+            state
+                .metrics
+                .record_retention_swept(jobs as u64, artifacts as u64);
             if jobs > 0 || artifacts > 0 {
                 tracing::info!(jobs, artifacts, "retention sweep deleted stale records");
             }
@@ -1018,7 +1128,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                     Some("execution was cancelled".into()),
                 );
                 state.metrics.record_cancelled();
-                state.audit.append(
+                state.record_audit(
                     &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
                     None,
                     audit_kinds::EXECUTION_CANCELLED,
@@ -1030,7 +1140,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                 let _ = state
                     .jobs
                     .transition(&id, JobState::TimedOut, Some(exec_result), None);
-                state.audit.append(
+                state.record_audit(
                     &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
                     None,
                     audit_kinds::EXECUTION_FAILED,
@@ -1042,7 +1152,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                 let _ = state
                     .jobs
                     .transition(&id, JobState::Completed, Some(exec_result), None);
-                state.audit.append(
+                state.record_audit(
                     &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
                     None,
                     audit_kinds::EXECUTION_COMPLETED,
@@ -1089,7 +1199,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                     None,
                     Some(client_safe_error(&error).1),
                 );
-                state.audit.append(
+                state.record_audit(
                     &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
                     None,
                     audit_kinds::EXECUTION_FAILED,
@@ -1108,7 +1218,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                 Some("execution was cancelled".into()),
             );
             state.metrics.record_cancelled();
-            state.audit.append(
+            state.record_audit(
                 &state
                     .jobs
                     .get(&id)
@@ -1201,7 +1311,8 @@ async fn authenticate(
     };
 
     if auth_configured && !exempt && principal.is_none() {
-        state.audit.append(
+        state.metrics.record_auth_failure();
+        state.record_audit(
             "anonymous",
             None,
             audit_kinds::AUTH_LOGIN_FAILED,
@@ -1220,7 +1331,7 @@ async fn authenticate(
     if !exempt {
         if let Some(principal) = principal.as_ref() {
             if state.seen_principals.insert(principal.id.clone()) {
-                state.audit.append(
+                state.record_audit(
                     &principal.id,
                     principal.org.as_deref(),
                     audit_kinds::AUTH_LOGIN_SUCCESS,
@@ -1335,7 +1446,7 @@ async fn execute(
     match &result {
         Ok(result) => {
             state.metrics.record_result(result);
-            state.audit.append(
+            state.record_audit(
                 &audit_actor(principal.as_ref()),
                 principal.as_ref().and_then(|p| p.org.as_deref()),
                 audit_kinds::EXECUTION_COMPLETED,
@@ -1357,7 +1468,7 @@ async fn execute(
                 .metrics
                 .execution_duration_ms_count
                 .fetch_add(1, Ordering::Relaxed);
-            state.audit.append(
+            state.record_audit(
                 &audit_actor(principal.as_ref()),
                 principal.as_ref().and_then(|p| p.org.as_deref()),
                 audit_kinds::EXECUTION_FAILED,
@@ -1433,7 +1544,7 @@ async fn execute_async(
     state.queue_depth.fetch_add(1, Ordering::Relaxed);
     match state.job_tx.try_send(id) {
         Ok(()) => {
-            state.audit.append(
+            state.record_audit(
                 &audit_actor(principal.as_ref()),
                 principal.as_ref().and_then(|p| p.org.as_deref()),
                 audit_kinds::EXECUTION_SUBMITTED,
@@ -1627,7 +1738,7 @@ async fn cancel_execution(
                 Ok(record) => {
                     state.held_permits.remove(&id);
                     state.metrics.record_cancelled();
-                    state.audit.append(
+                    state.record_audit(
                         &audit_actor(principal.as_ref()),
                         principal.as_ref().and_then(|p| p.org.as_deref()),
                         audit_kinds::EXECUTION_CANCELLED,
@@ -1666,6 +1777,7 @@ async fn delete_execution(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
     Extension(principal): Extension<Option<Principal>>,
+    headers: axum::http::HeaderMap,
 ) -> Result<StatusCode, (StatusCode, String)> {
     // Deleting someone else's job requires the Administrator role.
     let visible = job_visible_to(&state, &id, principal.as_ref());
@@ -1682,9 +1794,40 @@ async fn delete_execution(
             "cannot delete another principal's job".into(),
         ));
     }
+    // Approval gate (Phase 9): when CORTEXENV_REQUIRE_DELETE_APPROVAL
+    // is set, deleting a job consumes a single-use approved approval
+    // for `delete_job` on this job id. Unapproved deletes are blocked
+    // and audit-logged.
+    if state.require_delete_approval.load(Ordering::Relaxed) {
+        let approval_id = headers
+            .get("x-approval-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| Uuid::parse_str(value).ok());
+        let usable = approval_id.is_some_and(|approval| {
+            state
+                .approvals
+                .take(&approval, DestructiveAction::DeleteJob, Some(id))
+                .is_ok()
+        });
+        if !usable {
+            state.metrics.record_approval_blocked();
+            state.record_audit(
+                &audit_actor(principal.as_ref()),
+                principal.as_ref().and_then(|p| p.org.as_deref()),
+                audit_kinds::APPROVAL_BLOCKED,
+                Some(id),
+                None,
+                Some("delete_job requires an approved approval (X-Approval-Id)".into()),
+            );
+            return Err((
+                StatusCode::FORBIDDEN,
+                "deleting a job requires an approved approval (X-Approval-Id)".into(),
+            ));
+        }
+    }
     match state.jobs.delete(&id) {
         Ok(()) => {
-            state.audit.append(
+            state.record_audit(
                 &audit_actor(principal.as_ref()),
                 principal.as_ref().and_then(|p| p.org.as_deref()),
                 audit_kinds::EXECUTION_DELETED,
@@ -1765,6 +1908,146 @@ async fn list_audit(
     }))
 }
 
+/// Request approval for a destructive action (Phase 9).
+#[derive(Debug, Deserialize)]
+struct CreateApprovalRequest {
+    action: DestructiveAction,
+    #[serde(default)]
+    job_id: Option<Uuid>,
+    target: String,
+    reason: String,
+    #[serde(default)]
+    expires_in_secs: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct ApprovalListResponse {
+    approvals: Vec<ApprovalRecord>,
+}
+
+async fn create_approval(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(body): Json<CreateApprovalRequest>,
+) -> Result<(StatusCode, Json<ApprovalRecord>), (StatusCode, String)> {
+    if body.target.trim().is_empty() || body.reason.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "approval target and reason are required".into(),
+        ));
+    }
+    let record = state.approvals.request(
+        &audit_actor(principal.as_ref()),
+        body.action,
+        body.job_id,
+        body.target,
+        body.reason,
+        body.expires_in_secs,
+    );
+    state.metrics.record_approval_requested();
+    state.record_audit(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::APPROVAL_REQUESTED,
+        body.job_id,
+        None,
+        Some(format!("action={} id={}", record.action, record.id)),
+    );
+    Ok((StatusCode::CREATED, Json(record)))
+}
+
+/// One approval record visible to the principal: operators (and above)
+/// see every record; other principals see only their own requests.
+/// Without authentication configured, every record is visible.
+fn approval_visible_to(
+    state: &AppState,
+    id: &Uuid,
+    principal: Option<&Principal>,
+) -> Option<ApprovalRecord> {
+    let record = state.approvals.get(id)?;
+    match principal {
+        Some(p) if p.has_role(Role::Operator) => Some(record),
+        Some(p) => (record.requested_by == p.id).then_some(record),
+        None => Some(record),
+    }
+}
+
+async fn list_approvals(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Json<ApprovalListResponse> {
+    let approvals = state
+        .approvals
+        .list()
+        .into_iter()
+        .filter(|record| match principal.as_ref() {
+            Some(p) if p.has_role(Role::Operator) => true,
+            Some(p) => record.requested_by == p.id,
+            None => true,
+        })
+        .collect();
+    Json(ApprovalListResponse { approvals })
+}
+
+async fn get_approval(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<ApprovalRecord>, StatusCode> {
+    approval_visible_to(&state, &id, principal.as_ref())
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+async fn decide_approval(
+    state: &AppState,
+    principal: Option<&Principal>,
+    id: Uuid,
+    approve: bool,
+) -> Result<Json<ApprovalRecord>, (StatusCode, String)> {
+    let Some(record) = approval_visible_to(state, &id, principal) else {
+        return Err((StatusCode::NOT_FOUND, "approval not found".into()));
+    };
+    match state
+        .approvals
+        .decide(&id, approve, &audit_actor(principal))
+    {
+        Ok(decided) => {
+            state.record_audit(
+                &audit_actor(principal),
+                principal.and_then(|p| p.org.as_deref()),
+                audit_kinds::APPROVAL_DECIDED,
+                record.job_id,
+                None,
+                Some(format!(
+                    "action={} id={} decision={}",
+                    record.action,
+                    id,
+                    if approve { "approved" } else { "denied" }
+                )),
+            );
+            Ok(Json(decided))
+        }
+        Err(error) => Err((StatusCode::CONFLICT, error.to_string())),
+    }
+}
+
+async fn approve_approval(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<ApprovalRecord>, (StatusCode, String)> {
+    decide_approval(&state, principal.as_ref(), id, true).await
+}
+
+async fn deny_approval(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<ApprovalRecord>, (StatusCode, String)> {
+    decide_approval(&state, principal.as_ref(), id, false).await
+}
+
 /// Upload an artifact for a job (raw bytes; `X-Artifact-Name` is the
 /// workspace-relative path, `Content-Type` the media type).
 async fn upload_artifact(
@@ -1821,7 +2104,7 @@ async fn upload_artifact(
             configured_artifact_ttl_days(),
         )
         .map_err(store_error)?;
-    state.audit.append(
+    state.record_audit(
         &audit_actor(principal.as_ref()),
         principal.as_ref().and_then(|p| p.org.as_deref()),
         audit_kinds::ARTIFACT_UPLOADED,
@@ -1829,6 +2112,7 @@ async fn upload_artifact(
         Some(&meta.sha256),
         Some(format!("{} bytes, {}", meta.size_bytes, meta.media_type)),
     );
+    state.metrics.record_artifact_uploaded();
     Ok((
         StatusCode::CREATED,
         Json(sandbox_common::contract::ArtifactManifestEntry {
@@ -1862,7 +2146,7 @@ async fn download_artifact(
     let Some((meta, bytes)) = state.jobs.get_artifact(&sha256, owner) else {
         return Err(StatusCode::NOT_FOUND);
     };
-    state.audit.append(
+    state.record_audit(
         &audit_actor(principal.as_ref()),
         principal.as_ref().and_then(|p| p.org.as_deref()),
         audit_kinds::ARTIFACT_DOWNLOADED,
@@ -1870,6 +2154,7 @@ async fn download_artifact(
         Some(&meta.sha256),
         None,
     );
+    state.metrics.record_artifact_downloaded();
     Ok((
         StatusCode::OK,
         [
@@ -1948,6 +2233,71 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert!(response.headers().contains_key(REQUEST_ID_HEADER));
+    }
+
+    #[test]
+    fn metrics_render_includes_phase7_counters() {
+        // New Phase 7 counters start at zero and render in Prometheus
+        // format; exercise every record path and check the values move.
+        let metrics = ApiMetrics::default();
+        let rendered = metrics.render();
+        for name in [
+            "cortexenv_artifacts_uploaded_total",
+            "cortexenv_artifacts_downloaded_total",
+            "cortexenv_audit_events_total",
+            "cortexenv_auth_failures_total",
+            "cortexenv_executions_resource_killed_total",
+            "cortexenv_retention_jobs_deleted_total",
+            "cortexenv_retention_artifacts_deleted_total",
+            "cortexenv_cold_start_ms",
+        ] {
+            assert!(rendered.contains(name), "missing metric {name}");
+            assert!(
+                rendered.contains(&format!("{name} 0")),
+                "metric {name} should start at 0"
+            );
+        }
+        metrics.record_artifact_uploaded();
+        metrics.record_artifact_uploaded();
+        metrics.record_artifact_downloaded();
+        metrics.record_audit_event();
+        metrics.record_auth_failure();
+        metrics.record_retention_swept(3, 2);
+        metrics.set_cold_start_ms(42);
+        let rendered = metrics.render();
+        assert!(rendered.contains("cortexenv_artifacts_uploaded_total 2"));
+        assert!(rendered.contains("cortexenv_artifacts_downloaded_total 1"));
+        assert!(rendered.contains("cortexenv_audit_events_total 1"));
+        assert!(rendered.contains("cortexenv_auth_failures_total 1"));
+        assert!(rendered.contains("cortexenv_retention_jobs_deleted_total 3"));
+        assert!(rendered.contains("cortexenv_retention_artifacts_deleted_total 2"));
+        assert!(rendered.contains("cortexenv_cold_start_ms 42"));
+    }
+
+    #[test]
+    fn timed_out_executions_count_as_resource_kills() {
+        // The deadline kill path is the resource-kill signal: a timed-out
+        // result must increment both the timeout and the kill counters.
+        let metrics = ApiMetrics::default();
+        let mut result = sandbox_common::ExecutionResult {
+            id: Uuid::new_v4(),
+            exit_code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            timed_out: true,
+            duration_ms: 1,
+            completed_at: chrono::Utc::now(),
+            artifacts: Vec::new(),
+        };
+        metrics.record_result(&result);
+        let rendered = metrics.render();
+        assert!(rendered.contains("cortexenv_executions_timed_out_total 1"));
+        assert!(rendered.contains("cortexenv_executions_resource_killed_total 1"));
+        result.timed_out = false;
+        metrics.record_result(&result);
+        let rendered = metrics.render();
+        assert!(rendered.contains("cortexenv_executions_completed_total 1"));
+        assert!(rendered.contains("cortexenv_executions_resource_killed_total 1"));
     }
 
     #[tokio::test]
@@ -2162,6 +2512,8 @@ mod tests {
                 Duration::from_secs(1),
             )),
             audit: Arc::new(AuditLog::new_memory()),
+            approvals: Arc::new(ApprovalStore::new()),
+            require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
         };
@@ -3196,6 +3548,8 @@ mod tests {
                 Duration::from_secs(1),
             )),
             audit: Arc::new(AuditLog::new_memory()),
+            approvals: Arc::new(ApprovalStore::new()),
+            require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
         };
@@ -3395,6 +3749,221 @@ mod tests {
                 Request::builder()
                     .method("DELETE")
                     .uri(format!("/v1/executions/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (status, _) = get_job(app, id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    async fn post_json_value(
+        app: Router,
+        uri: &str,
+        body: serde_json::Value,
+    ) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value =
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn approval_lifecycle_request_approve_list_get_deny() {
+        let app = router(Arc::new(Runtime::default()));
+        let (status, created) = post_json_value(
+            app.clone(),
+            "/v1/approvals",
+            serde_json::json!({
+                "action": "finalize_result",
+                "target": "job-abc",
+                "reason": "numbers verified against execution output"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["status"], "pending");
+        assert_eq!(created["action"], "finalize_result");
+        let id = created["id"].as_str().unwrap().to_string();
+
+        let (status, listed) = post_json_value(
+            app.clone(),
+            "/v1/approvals",
+            serde_json::json!({
+                "action": "export_data", "target": "sales.csv", "reason": "share with team"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let export_id = listed["id"].as_str().unwrap().to_string();
+
+        // Approve the first, deny the second.
+        let (status, approved) = post_json_value(
+            app.clone(),
+            &format!("/v1/approvals/{id}/approve"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{approved}");
+        assert_eq!(approved["status"], "approved");
+        assert!(approved["decided_by"].is_string());
+        // A decided approval cannot be decided again.
+        let (status, _) = post_json_value(
+            app.clone(),
+            &format!("/v1/approvals/{id}/deny"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (status, denied) = post_json_value(
+            app.clone(),
+            &format!("/v1/approvals/{export_id}/deny"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{denied}");
+        assert_eq!(denied["status"], "denied");
+
+        // List shows both, newest first.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/approvals")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let list: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(list["approvals"].as_array().unwrap().len(), 2);
+
+        // Missing target/reason is rejected.
+        let (status, _) = post_json_value(
+            app.clone(),
+            "/v1/approvals",
+            serde_json::json!({"action": "delete_job", "target": "", "reason": "x"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Unknown approval id is 404.
+        let (status, _) = post_json_value(
+            app.clone(),
+            &format!("/v1/approvals/{}/approve", Uuid::new_v4()),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_gate_blocks_without_approval_and_allows_with_it() {
+        let (app, state) = server(Arc::new(Runtime::default()));
+        state.require_delete_approval.store(true, Ordering::Relaxed);
+        let (status, id) = submit_async(app.clone(), python_body("print('bye')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.unwrap();
+        wait_for_status(app.clone(), id, "completed", 100).await;
+
+        // No approval header: blocked + counted.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/executions/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Approval for the wrong job: still blocked.
+        let (status, wrong) = post_json_value(
+            app.clone(),
+            "/v1/approvals",
+            serde_json::json!({
+                "action": "delete_job",
+                "job_id": Uuid::new_v4(),
+                "target": format!("job {id}"),
+                "reason": "cleanup"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let wrong_id = wrong["id"].as_str().unwrap();
+        let (status, _) = post_json_value(
+            app.clone(),
+            &format!("/v1/approvals/{wrong_id}/approve"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/executions/{id}"))
+                    .header("x-approval-id", wrong_id)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        // Correct approval: delete succeeds, and the approval is spent.
+        let (status, record) = post_json_value(
+            app.clone(),
+            "/v1/approvals",
+            serde_json::json!({
+                "action": "delete_job",
+                "job_id": id,
+                "target": format!("job {id}"),
+                "reason": "cleanup"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let approval_id = record["id"].as_str().unwrap().to_string();
+        let (status, _) = post_json_value(
+            app.clone(),
+            &format!("/v1/approvals/{approval_id}/approve"),
+            serde_json::json!({}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/executions/{id}"))
+                    .header("x-approval-id", approval_id)
                     .body(Body::empty())
                     .unwrap(),
             )

@@ -39,6 +39,12 @@ pub mod kinds {
     pub const ARTIFACT_UPLOADED: &str = "artifact.uploaded";
     /// An artifact was downloaded.
     pub const ARTIFACT_DOWNLOADED: &str = "artifact.downloaded";
+    /// A destructive-action approval was requested.
+    pub const APPROVAL_REQUESTED: &str = "approval.requested";
+    /// A destructive-action approval was decided (approved/denied).
+    pub const APPROVAL_DECIDED: &str = "approval.decided";
+    /// A destructive action was blocked for lack of approval.
+    pub const APPROVAL_BLOCKED: &str = "approval.blocked";
 }
 
 /// One audit event.

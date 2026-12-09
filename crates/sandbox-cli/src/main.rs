@@ -1,6 +1,7 @@
 //! Local CLI for smoke-testing execution and managing durable job data.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use sandbox_api::audit::AuditLog;
 use sandbox_api::durable::{backup_data_dir, restore_data_dir, JobStore};
 use sandbox_common::{ExecutionRequest, Language, NetworkPolicy, ResourceLimits};
 use sandbox_runtime::Runtime;
@@ -69,11 +70,17 @@ enum Commands {
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
+    /// Verify the audit-log hash chain in a data directory (Phase 10).
+    AuditVerify {
+        /// Data directory to verify.
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt::init();
+    sandbox_api::observability::init_logging();
     let args = Args::parse();
     match args.command {
         Some(Commands::Run { file, timeout_ms }) => run_wasm(file, timeout_ms).await,
@@ -116,6 +123,15 @@ async fn main() -> Result<()> {
                 );
             }
             Ok(())
+        }
+        Some(Commands::AuditVerify { data_dir }) => {
+            let log = AuditLog::open(&data_dir);
+            if log.verify() {
+                println!("audit chain OK ({} events)", log.len());
+                Ok(())
+            } else {
+                anyhow::bail!("audit chain FAILED in {}", data_dir.display())
+            }
         }
         None => {
             let file = args.file.context("a WASM file is required (see --help)")?;

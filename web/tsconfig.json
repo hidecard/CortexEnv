@@ -1,0 +1,1 @@
+{"compilerOptions":{"declaration":false,"exactOptionalPropertyTypes":false,"forceConsistentCasingInFileNames":true,"lib":["ES2022","DOM","DOM.Iterable"],"module":"ESNext","moduleResolution":"bundler","noUncheckedIndexedAccess":true,"outDir":"dist","skipLibCheck":true,"sourceMap":true,"strict":true,"target":"ES2022"},"include":["src","tests","vite.config.ts"]}
