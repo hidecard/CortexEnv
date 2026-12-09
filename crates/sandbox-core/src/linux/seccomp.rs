@@ -5,10 +5,11 @@
 //! before loading a runtime. Namespaces, filesystem policy, cgroups, and
 //! parent supervision remain separate required controls.
 //!
-//! The allowlists are deliberately conservative. The Python profile is the
-//! only one wired into a launch path (the native child supervisor); the
-//! WASM and JavaScript profiles are defined for the future out-of-process
-//! helper binaries those runtimes still need, and are currently unused.
+//! The allowlists are deliberately conservative. The Python profile is
+//! wired into the native child supervisor, and the WASM profile is wired
+//! into the same supervisor for the `cortexenv-wasm-helper` binary; the
+//! JavaScript profile is defined for the future out-of-process helper
+//! that runtime still needs, and is currently unused.
 //! Network syscalls (`socket`, `connect`, `bind`, `listen`, `accept`,
 //! `sendto`, `recvfrom`, …) are denied in every profile, so
 //! `NetworkPolicy::Deny` is enforced by the kernel, not just by convention.
@@ -228,13 +229,28 @@ fn base_allowlist() -> &'static [i64] {
     ]
 }
 
-/// Allowlist for one profile. WASM and JavaScript share the base list;
-/// Python adds the process-spawning syscalls.
+/// Allowlist for one profile. WASM adds thread creation to the base list:
+/// the `cortexenv-wasm-helper` runs Wasmtime in-process and needs `clone`
+/// for its epoch-timer thread (and for threads Wasmtime itself spawns).
+/// The guest cannot issue syscalls at all — only the helper binary can
+/// spawn a thread — and the PID namespace plus `RLIMIT_NPROC` still bound
+/// process creation. `execve`/`fork` stay denied: the helper never execs
+/// or forks. JavaScript keeps the base list until its own helper lands
+/// (it will need the same thread-creation addition). Python adds the
+/// process-spawning syscalls.
 fn profile_allowlist(profile: SeccompProfile) -> Vec<i64> {
     match profile {
-        SeccompProfile::Wasm | SeccompProfile::JavaScript => base_allowlist().to_vec(),
+        SeccompProfile::Wasm => wasm_allowlist(),
+        SeccompProfile::JavaScript => base_allowlist().to_vec(),
         SeccompProfile::Python => python_allowlist(),
     }
+}
+
+/// The WASM profile is the base allowlist plus thread creation.
+fn wasm_allowlist() -> Vec<i64> {
+    let mut allowed = base_allowlist().to_vec();
+    allowed.extend_from_slice(&[libc::SYS_clone, libc::SYS_clone3]);
+    allowed
 }
 
 /// The Python profile is the base allowlist plus process-spawning syscalls.
@@ -304,6 +320,13 @@ mod tests {
         }
         assert!(!base_allowlist().contains(&libc::SYS_execve));
         assert!(!base_allowlist().contains(&libc::SYS_fork));
+        // The WASM helper needs thread creation for its epoch-timer
+        // thread, but never execs or forks.
+        let wasm = wasm_allowlist();
+        assert!(wasm.contains(&libc::SYS_clone));
+        assert!(wasm.contains(&libc::SYS_clone3));
+        assert!(!wasm.contains(&libc::SYS_execve));
+        assert!(!wasm.contains(&libc::SYS_fork));
     }
 
     #[test]

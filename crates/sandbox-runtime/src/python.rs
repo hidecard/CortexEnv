@@ -4,16 +4,17 @@
 //! (`cortexenv-supervisor`) when `CORTEXENV_ENABLE_LINUX_SANDBOX=true`: the
 //! supervisor forks a child into fresh user/mount/PID/network/UTS/IPC
 //! namespaces, maps the launching identity, attaches it to its cgroup before
-//! exec, and the child hardens itself (private `/tmp` and `/workspace`
-//! tmpfs, masked `/proc`, read-only `/usr`, rlimits, `no_new_privs`,
-//! capability drop, seccomp allowlist) before execing the interpreter.
-//! Supervisor setup failure never falls back to an unrestricted
-//! interpreter: it fails with `SandboxError::Isolation`.
+//! exec, and the child hardens itself (pivot_root minimal rootfs with a
+//! read-only `/usr`, private `/tmp` and `/workspace` tmpfs, masked `/proc`,
+//! rlimits, `no_new_privs`, capability drop, seccomp allowlist) before
+//! execing the interpreter. When the kernel refuses the pivot, the
+//! supervisor warns and falls back to the previous layout (private
+//! mounts over the visible host root) instead of failing closed — a
+//! known gap. Supervisor setup failure never falls back to an
+//! unrestricted interpreter: it fails with `SandboxError::Isolation`.
 //! `CORTEXENV_CGROUP_ROOT` separately opts into cgroup v2 resource controls
 //! and group cleanup when the kernel supports it. Without the supervisor
 //! opt-in, [`NetworkPolicy::Deny`] is not enforced by the host.
-//! The complete filesystem policy (pivot_root to a minimal rootfs) remains
-//! pending; until then host paths owned by the launching uid stay visible.
 //! Do not use this adapter as protection against hostile code.
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
@@ -95,6 +96,14 @@ pub(crate) async fn execute_with_artifact_dir(
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 pub(crate) fn linux_supervisor_available() -> bool {
     resolve_supervisor_binary().is_some()
+}
+
+/// Located supervisor binary path, when the helper can be found. The
+/// WASM adapter reuses this so both supervised runtimes resolve the
+/// same binary.
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+pub(crate) fn supervisor_binary() -> Option<PathBuf> {
+    resolve_supervisor_binary()
 }
 
 #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
@@ -1232,14 +1241,15 @@ mod tests {
         );
     }
 
-    /// Escape tests for the pending pivot_root minimal rootfs. They assert
-    /// the desired end state and are ignored until the filesystem policy
-    /// lands; running them now would fail because host paths are still
-    /// visible (read-only where the remount succeeded).
+    /// Escape tests for the pivot_root minimal rootfs. They assert the
+    /// desired end state: host paths outside the minimal rootfs are not
+    /// visible at all. They run where the kernel grants the pivot (this
+    /// VM) and skip where the supervisor binary or kernel feature is
+    /// unavailable; on a host where the pivot is refused they fail,
+    /// because the fallback layout leaves host paths visible.
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
-    #[ignore = "pivot_root minimal rootfs not implemented yet"]
-    async fn ignored_absolute_path_escape_requires_pivot_root() {
+    async fn absolute_path_escape_is_blocked() {
         let Some(result) = supervised(
             "try:\n    open('/etc/passwd').read()\n    print('escaped')\nexcept OSError:\n    print('blocked')",
         )
@@ -1253,8 +1263,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
-    #[ignore = "pivot_root minimal rootfs not implemented yet"]
-    async fn ignored_symlink_escape_requires_pivot_root() {
+    async fn symlink_escape_is_blocked() {
         let Some(result) = supervised(
             "import os\nos.symlink('/etc/passwd', 'link')\ntry:\n    open('link').read()\n    print('escaped')\nexcept OSError:\n    print('blocked')",
         )
@@ -1268,8 +1277,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
-    #[ignore = "pivot_root minimal rootfs not implemented yet"]
-    async fn ignored_host_secret_visibility_requires_pivot_root() {
+    async fn host_secret_is_not_visible() {
         let secret = format!("cortexenv-host-secret-{}", uuid::Uuid::new_v4());
         let path = std::env::current_dir().unwrap().join(format!(
             "cortexenv-host-secret-{}.txt",
@@ -1293,8 +1301,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
-    #[ignore = "pivot_root minimal rootfs not implemented yet"]
-    async fn ignored_docker_socket_visibility_requires_pivot_root() {
+    async fn docker_socket_is_not_visible() {
         let Some(result) = supervised(
             "import os\nprint('docker_socket=' + str(os.path.exists('/var/run/docker.sock')))",
         )
@@ -1312,9 +1319,13 @@ mod tests {
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
-    #[ignore = "pivot_root minimal rootfs not implemented yet"]
-    async fn ignored_workspace_external_write_requires_pivot_root() {
-        let path = std::env::temp_dir().join(format!(
+    async fn workspace_external_write_is_blocked() {
+        // NOTE: this must NOT use std::env::temp_dir(): /tmp is a
+        // private tmpfs inside the sandbox by design, so a write there
+        // succeeds without ever touching the host /tmp. The probe uses a
+        // path under the host working directory instead, which does not
+        // exist inside the pivot_root minimal rootfs.
+        let path = std::env::current_dir().unwrap().join(format!(
             "cortexenv-escape-write-{}.txt",
             uuid::Uuid::new_v4()
         ));

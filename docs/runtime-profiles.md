@@ -6,11 +6,11 @@
 
 | Language | Adapter | Input | Child process | Timeout | Runtime-local memory limit | Accepted network policy | Hostile-code boundary |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| `wasm` | Wasmtime | Hexadecimal module bytes | No | Yes, per-execution epoch deadline | Yes, guest linear memory | `deny` | No |
+| `wasm` | Wasmtime 51 (out-of-process `cortexenv-wasm-helper` when the Linux supervisor is enabled; in-process in trusted mode) | Hexadecimal module bytes | Yes | Yes, per-execution epoch deadline | Yes, guest linear memory | `deny` | No |
 | `javascript` | `deno_core` | UTF-8 source text | No | Yes, deadline/interrupt behavior | No complete OS memory limit | `deny` | No |
 | `python` | `python3` | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | `deny` | No |
 
-Python uses `-I -S -`, clears the child environment, and uses a process group. Setting `CORTEXENV_ENABLE_LINUX_SANDBOX=true` runs Python behind the native `cortexenv-supervisor` helper: user/mount/PID/network/IPC/UTS namespaces, id maps written by the supervisor parent, cgroup attach before exec, private tmpfs at `/tmp` (16 MiB) and `/workspace` (64 MiB), a minimal `/dev`, `/proc` masked to `/proc/self` where a fresh procfs mount is refused, a read-only `/usr`, rlimits, `no_new_privs`, dropped capabilities, and the Python seccomp allowlist; setup failure has no unrestricted fallback. The namespace `/workspace` is ephemeral and does not mount host input/output artifacts. When `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree, the supervisor attaches its child to the cgroup before exec; without the supervisor, the legacy path separately uses the prepared admission lifecycle: workspace/cgroup creation, stopped-launcher attach, source-release permit, and cgroup cleanup.
+Python uses `-I -S -`, clears the child environment, and uses a process group. Setting `CORTEXENV_ENABLE_LINUX_SANDBOX=true` runs Python behind the native `cortexenv-supervisor` helper: user/mount/PID/network/IPC/UTS namespaces, id maps written by the supervisor parent, cgroup attach before exec, a pivot_root minimal rootfs (read-only `/usr`, private tmpfs at `/tmp` (16 MiB) and `/workspace` (64 MiB), a minimal `/dev`, `/proc` masked to `/proc/self` where a fresh procfs mount is refused), rlimits, `no_new_privs`, dropped capabilities, and the Python seccomp allowlist; setup failure has no unrestricted fallback. WASM runs behind the same supervisor via the `cortexenv-wasm-helper` binary (one JSON request on stdin, one JSON result on stdout; WASM seccomp allowlist; the helper is bind-mounted to `/cortexenv-runtime` inside the new root). The namespace `/workspace` is ephemeral and does not mount host input/output artifacts. When `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree, the supervisor attaches its child to the cgroup before exec; without the supervisor, the legacy path separately uses the prepared admission lifecycle: workspace/cgroup creation, stopped-launcher attach, source-release permit, and cgroup cleanup.
 
 ## Rust discovery API
 
@@ -24,8 +24,8 @@ assert!(python.child_process);
 assert_eq!(python.network, "deny");
 ```
 
-The profile fields intentionally expose limitations such as `hostile_code_boundary: false`. Callers must not infer that `network: deny` blocks host networking unless the optional Python supervisor is enabled. The mode is partial: the pivot_root filesystem policy, deployment-matrix verification, and JavaScript/WASM isolation remain incomplete; the Python seccomp allowlist and supervisor are implemented.
+The profile fields intentionally expose limitations such as `hostile_code_boundary: false`. Callers must not infer that `network: deny` blocks host networking unless the optional supervisor is enabled. The mode is partial: deployment-matrix verification and JavaScript isolation remain incomplete, and the pivot fallback is not fail-closed; the pivot_root filesystem policy, the Python and WASM seccomp allowlists, and the Python/WASM supervisors are implemented.
 
 ## Security-mode interaction
 
-`CORTEXENV_SECURITY_MODE=trusted` permits the current adapters for trusted development. `restricted` and `production` start the service but gate execution per request: only Python behind the child supervisor may run. `hostile-code` fails during runtime startup because the profiles currently report no complete hostile-code boundary.
+`CORTEXENV_SECURITY_MODE=trusted` permits the current adapters for trusted development. `restricted` and `production` start the service but gate execution per request: only Python and WASM behind the child supervisor may run. `hostile-code` fails during runtime startup because the profiles currently report no complete hostile-code boundary.

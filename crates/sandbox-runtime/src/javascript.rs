@@ -17,6 +17,30 @@ use std::{
 };
 use tokio::{sync::oneshot, time::sleep};
 
+/// One-time V8/snapshot initialization.
+///
+/// Creating two `deno_core` isolates concurrently on threads that have
+/// never created one segfaults (SIGSEGV) in this VM — reproduced with
+/// bare isolates, no adapter involved. Creating one isolate first (on
+/// any thread) makes later concurrent creation safe: the fault is a
+/// one-time lazy initialization race in the V8 snapshot/platform setup,
+/// not in concurrent execution itself. This `Once` forces that first
+/// creation, under a lock, before any execution's own isolate is built.
+/// Without it, concurrent JavaScript executions crash the process; with
+/// it, the previously-ignored `concurrent_javascript_busy_loops` test
+/// passes. See `concurrent_isolates_are_safe_after_one_time_init`.
+static JS_RUNTIME_INIT: std::sync::Once = std::sync::Once::new();
+
+/// Create and drop one throwaway isolate so the V8 platform and the
+/// shared snapshot are initialized exactly once, before any concurrent
+/// isolate creation can race on them.
+fn ensure_js_initialized() {
+    JS_RUNTIME_INIT.call_once(|| {
+        let mut warmup = JsRuntime::new(RuntimeOptions::default());
+        let _ = warmup.execute_script("<sandbox-init>", "1;");
+    });
+}
+
 #[derive(Clone)]
 struct OutputCapture {
     stdout: Vec<u8>,
@@ -119,6 +143,9 @@ fn execute_sync(
         "op_print" => op.disable(),
         _ => op,
     }));
+    // Initialize the V8 platform/snapshot once (see JS_RUNTIME_INIT):
+    // the first isolate creation must not race with another thread's.
+    ensure_js_initialized();
     let mut runtime = JsRuntime::new(RuntimeOptions {
         extensions: vec![extension],
         ..Default::default()
@@ -230,13 +257,13 @@ mod tests {
         assert_eq!(bounded.stdout.len(), 32);
     }
 
-    /// Diagnostic: two concurrent 1s JS busy loops (the shape of the API
-    /// quota test). Ignored: concurrent V8 isolates segfault (SIGSEGV) in
-    /// this VM — a pre-existing deno_core fault, reproduced at the runtime
-    /// level with no API worker involved. Needs investigation on a
-    /// disposable VM / newer deno_core; do not un-ignore without that.
+    /// Regression: two concurrent 1s JS busy loops (the shape of the API
+    /// quota test). Used to segfault (SIGSEGV) on concurrent isolate
+    /// creation — a one-time V8 snapshot-init race. Fixed by the
+    /// `JS_RUNTIME_INIT` warmup in `execute_sync` (see
+    /// `concurrent_isolates_are_safe_after_one_time_init`); this test
+    /// pins that fix.
     #[tokio::test]
-    #[ignore = "concurrent V8 isolates segfault (SIGSEGV) in this VM; pre-existing deno_core fault"]
     async fn concurrent_javascript_busy_loops() {
         for _ in 0..3 {
             let code = "const until = Date.now() + 1000; while (Date.now() < until) {}";
@@ -279,5 +306,25 @@ mod tests {
         request.network = NetworkPolicy::Loopback;
         let error = execute(&request).await.unwrap_err();
         assert!(matches!(error, SandboxError::InvalidRequest(_)));
+    }
+
+    /// Regression for the V8 init race (see `JS_RUNTIME_INIT`): one
+    /// isolate is created and dropped on the main thread first, then
+    /// two isolates are created concurrently. Without the warmup this
+    /// segfaults; with it the pair is safe.
+    #[test]
+    fn concurrent_isolates_are_safe_after_one_time_init() {
+        {
+            let mut warmup = JsRuntime::new(RuntimeOptions::default());
+            warmup.execute_script("<warmup>", "1 + 1;").unwrap();
+        }
+        let run = || {
+            let mut runtime = JsRuntime::new(RuntimeOptions::default());
+            runtime.execute_script("<repro>", "1 + 1;").unwrap();
+        };
+        let a = std::thread::spawn(run);
+        let b = std::thread::spawn(run);
+        a.join().unwrap();
+        b.join().unwrap();
     }
 }

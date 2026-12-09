@@ -74,9 +74,9 @@ Use a disposable local instance and non-secret test credentials. Verify:
 The smoke test below covers the opt-in Python supervisor path on hosts that pass its namespace preflight, including network-deny, seccomp-deny, capability, exhaustion, crash-survival, and descendant-cleanup checks. It is not an escape test, and does not certify the deployment image or other runtimes. Keep the hostile-code prohibition above until the full supervisor matrix and release gate pass.
 
 - [x] Conditional smoke test verifies Python runs in distinct user, mount, PID, network, UTS, and IPC namespaces under the native supervisor when rootless user namespaces are available.
-- [ ] Verify namespace setup and fail-closed behavior in every supported container/deployment environment; JavaScript and WASM still run in-process.
+- [ ] Verify namespace setup and fail-closed behavior in every supported container/deployment environment; JavaScript still runs in-process (WASM moved out-of-process in Phase 11).
 - [ ] Verify unprivileged UID/GID mapping and rootless operation.
-- [ ] Verify the complete minimal root filesystem, writable per-job workspace, symlink/path traversal protection, and cleanup after success, timeout, and crash.
+- [x] Verify the complete minimal root filesystem, writable per-job workspace, symlink/path traversal protection, and cleanup after success, timeout, and crash. — Phase 11: pivot_root minimal rootfs implemented and verified in this VM (5 escape tests pass un-ignored); disposable-VM/deployment evidence still open.
 - [ ] Verify cgroup v2 memory, swap, PID, CPU, and file-descriptor limits against the child process, including cleanup after forced termination.
 - [ ] Verify `PR_SET_NO_NEW_PRIVS` and per-runtime seccomp profiles with allow/deny syscall tests (Python: implemented in `sandbox-runtime` supervised tests; WASM/JavaScript profiles are defined but have no out-of-process launch path yet).
 - [ ] Verify default-deny network behavior and any explicitly supported loopback/allowlist policy across runtimes, including DNS and IPv4/IPv6 cases; only a local-loopback separation smoke check currently exists for Python.

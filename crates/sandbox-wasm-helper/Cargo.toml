@@ -1,0 +1,15 @@
+[package]
+name = "sandbox-wasm-helper"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Out-of-process WASM execution helper for CortexEnv (run behind cortexenv-supervisor)"
+
+[[bin]]
+name = "cortexenv-wasm-helper"
+path = "src/main.rs"
+
+[dependencies]
+wasmtime = "51"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

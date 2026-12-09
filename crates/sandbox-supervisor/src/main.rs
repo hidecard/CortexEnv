@@ -42,6 +42,7 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+use sandbox_core::linux::SeccompProfile;
 use std::{env, ffi::OsString, path::PathBuf};
 
 /// Exit code used when Linux isolation is unavailable or fails.
@@ -68,6 +69,9 @@ pub struct SupervisorArgs {
     pub file_descriptors: u64,
     /// Optional `cgroup.procs` file to attach the child to before exec.
     pub cgroup_procs: Option<PathBuf>,
+    /// Runtime-specific seccomp allowlist installed in the child before
+    /// exec. Defaults to the Python profile.
+    pub seccomp_profile: SeccompProfile,
     /// When set, exec `/usr/bin/true` instead of the runtime: a cheap
     /// availability probe that exercises the whole supervisor path.
     pub check: bool,
@@ -76,7 +80,8 @@ pub struct SupervisorArgs {
 fn usage() -> String {
     "usage: cortexenv-supervisor --workspace <path> --runtime-root <path> \
      --runtime <path> --memory-bytes <n> --timeout-ms <n> \
-     --processes <n> --fds <n> [--cgroup-procs <path>] [--check] \
+     --processes <n> --fds <n> [--cgroup-procs <path>] \
+     [--seccomp-profile wasm|python|javascript] [--check] \
      [-- <runtime args...>]"
         .to_string()
 }
@@ -91,6 +96,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
     let mut process_count: Option<u32> = None;
     let mut file_descriptors: Option<u64> = None;
     let mut cgroup_procs: Option<PathBuf> = None;
+    let mut seccomp_profile = SeccompProfile::Python;
     let mut check = false;
     let mut runtime_args: Vec<OsString> = Vec::new();
 
@@ -115,6 +121,16 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
             "--runtime-root" => runtime_root = take_value(&mut items),
             "--runtime" => runtime = take_value(&mut items),
             "--cgroup-procs" => cgroup_procs = take_value(&mut items),
+            "--seccomp-profile" => {
+                let value = take_value(&mut items)
+                    .and_then(|value| value.to_str().map(str::to_ascii_lowercase));
+                seccomp_profile = match value.as_deref() {
+                    Some("wasm") => SeccompProfile::Wasm,
+                    Some("python") => SeccompProfile::Python,
+                    Some("javascript") => SeccompProfile::JavaScript,
+                    _ => return None,
+                };
+            }
             "--memory-bytes" => {
                 memory_bytes =
                     take_value(&mut items).and_then(|value| value.to_str()?.parse().ok());
@@ -145,6 +161,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
         process_count: process_count?,
         file_descriptors: file_descriptors?,
         cgroup_procs,
+        seccomp_profile,
         check,
     })
 }
@@ -576,15 +593,28 @@ mod linux {
 
     /// The grandchild: PID 1 in the new PID namespace. Harden, then exec.
     fn run_grandchild(args: &SupervisorArgs, limits: &ResourceLimits) -> ! {
-        let config = ChildIsolationConfig::default();
-        let mounts =
-            match harden_child_detailed(limits, config, &args.workspace, &args.runtime_root) {
-                Ok(mounts) => mounts,
-                Err(step) => fail(&format!("child hardening failed at step: {step}")),
-            };
+        let config = ChildIsolationConfig {
+            seccomp_profile: args.seccomp_profile,
+            ..ChildIsolationConfig::default()
+        };
+        let mounts = match harden_child_detailed(
+            limits,
+            config,
+            &args.workspace,
+            &args.runtime_root,
+            &args.runtime,
+        ) {
+            Ok(mounts) => mounts,
+            Err(step) => fail(&format!("child hardening failed at step: {step}")),
+        };
         if mounts.proc_masked {
             eprintln!(
                 "cortexenv-supervisor: warning: fresh procfs mount refused, /proc masked to /proc/self only"
+            );
+        }
+        if !mounts.pivot_root {
+            eprintln!(
+                "cortexenv-supervisor: warning: pivot_root minimal rootfs unavailable, host paths outside the private mounts stay visible"
             );
         }
         if !mounts.root_readonly {
@@ -598,7 +628,7 @@ mod linux {
         let program = if args.check {
             PathBuf::from("/usr/bin/true")
         } else {
-            args.runtime.clone()
+            mounts.runtime_path.clone()
         };
         let mut argv: Vec<CString> = Vec::with_capacity(args.runtime_args.len() + 1);
         argv.push(c_string(program.as_os_str()));
@@ -725,6 +755,7 @@ mod tests {
             Some(PathBuf::from("/sys/fs/cgroup/x/cgroup.procs"))
         );
         assert!(!args.check);
+        assert_eq!(args.seccomp_profile, SeccompProfile::Python);
         assert_eq!(
             args.runtime_args,
             vec![
@@ -733,6 +764,51 @@ mod tests {
                 OsString::from("-")
             ]
         );
+    }
+
+    #[test]
+    fn parses_seccomp_profile_flag() {
+        let args = parse_args(arg_strings(&[
+            "cortexenv-supervisor",
+            "--workspace",
+            "/tmp/ws",
+            "--runtime-root",
+            "/usr",
+            "--runtime",
+            "/usr/bin/cortexenv-wasm-helper",
+            "--memory-bytes",
+            "134217728",
+            "--timeout-ms",
+            "5000",
+            "--processes",
+            "32",
+            "--fds",
+            "64",
+            "--seccomp-profile",
+            "wasm",
+        ]))
+        .unwrap();
+        assert_eq!(args.seccomp_profile, SeccompProfile::Wasm);
+        assert!(parse_args(arg_strings(&[
+            "cortexenv-supervisor",
+            "--workspace",
+            "/tmp/ws",
+            "--runtime-root",
+            "/usr",
+            "--runtime",
+            "/usr/bin/python3",
+            "--memory-bytes",
+            "134217728",
+            "--timeout-ms",
+            "5000",
+            "--processes",
+            "32",
+            "--fds",
+            "64",
+            "--seccomp-profile",
+            "node",
+        ]))
+        .is_none());
     }
 
     #[test]

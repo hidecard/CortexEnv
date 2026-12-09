@@ -29,7 +29,7 @@ For local development with trusted code, set:
 export CORTEXENV_SECURITY_MODE=trusted
 ```
 
-This is the compatibility/development mode. It does not provide the complete filesystem policy. Python can separately opt into the native child supervisor with `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; this does not enable isolation for WASM or JavaScript and is not a hostile-code boundary.
+This is the compatibility/development mode. It does not provide the complete filesystem policy. Python and WASM can separately opt into the native child supervisor with `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; this does not enable isolation for JavaScript and is not a hostile-code boundary.
 
 For a production-oriented configuration, use:
 

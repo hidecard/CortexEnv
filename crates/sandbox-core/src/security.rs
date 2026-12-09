@@ -36,11 +36,12 @@ impl SecurityMode {
     /// Reject in-process execution when the required supervisor is not active.
     ///
     /// `trusted` runs the current adapters as-is. `restricted` allows only
-    /// Python behind the native child supervisor; WASM and JavaScript still
-    /// run in-process and are rejected until they gain an out-of-process
-    /// helper binary with IPC. `hostile-code` always fails closed: the
-    /// complete isolation boundary (pivot_root minimal rootfs, adversarial
-    /// evidence, independent review) is not finished yet.
+    /// Python and WASM behind the native child supervisor (WASM via the
+    /// `cortexenv-wasm-helper` binary); JavaScript still runs in-process
+    /// and is rejected until it gains an out-of-process helper binary with
+    /// IPC. `hostile-code` always fails closed: the complete isolation
+    /// boundary (pivot_root minimal rootfs, adversarial evidence,
+    /// independent review) is not finished yet.
     pub fn ensure_in_process_execution_allowed(self) -> Result<(), SandboxError> {
         match self {
             Self::Trusted => Ok(()),
@@ -61,8 +62,11 @@ impl SecurityMode {
     /// Gate one execution request by language and supervisor availability.
     ///
     /// `supervisor_available` must report whether the native child
-    /// supervisor can actually be launched for Python. In `restricted`
-    /// mode a missing supervisor fails closed rather than running Python
+    /// supervisor path for this language can actually be launched:
+    /// Python behind `cortexenv-supervisor`, WASM behind the supervisor
+    /// plus the `cortexenv-wasm-helper` binary, JavaScript never (no
+    /// helper yet — callers pass `false`). In `restricted` mode a missing
+    /// supervisor fails closed rather than running the runtime
     /// unsupervised.
     pub fn ensure_execution_allowed(
         self,
@@ -73,7 +77,7 @@ impl SecurityMode {
         match self {
             Self::Trusted => Ok(()),
             Self::Restricted => match language {
-                Language::Python if supervisor_available => Ok(()),
+                Language::Python | Language::Wasm if supervisor_available => Ok(()),
                 _ => Err(SandboxError::Isolation),
             },
             Self::HostileCode => Err(SandboxError::Isolation),
@@ -133,8 +137,13 @@ mod tests {
         assert!(SecurityMode::Restricted
             .ensure_execution_allowed(Language::Python, false)
             .is_err());
+        // WASM is allowed in restricted mode only behind the supervisor
+        // + helper; without them it is still rejected.
         assert!(SecurityMode::Restricted
             .ensure_execution_allowed(Language::Wasm, true)
+            .is_ok());
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::Wasm, false)
             .is_err());
         assert!(SecurityMode::Restricted
             .ensure_execution_allowed(Language::JavaScript, true)

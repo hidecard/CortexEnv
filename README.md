@@ -60,9 +60,9 @@ flowchart LR
 
 1. A client creates an `ExecutionRequest` with a UUID, language, source/module payload, resource limits, and network policy.
 2. `sandbox-common` rejects empty or oversized code and validates timeout, CPU quota, memory, process, file-descriptor, and output ceilings.
-3. `sandbox-core` validates and records an explicit isolation plan. Python `network: deny` is enforced by a network namespace only when `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; otherwise host-level network isolation is not enforced. The namespace mode is partial and does not cover JavaScript/WASM.
+3. `sandbox-core` validates and records an explicit isolation plan. Python and WASM `network: deny` is enforced by a network namespace only when `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; otherwise host-level network isolation is not enforced. The namespace mode is partial and does not cover JavaScript.
 4. `sandbox-runtime` dispatches to the selected runtime. WASM bytes are supplied as hexadecimal text; JavaScript and Python are supplied as source text.
-5. The runtime captures bounded output and returns a structured `ExecutionResult`. Wasmtime enforces guest linear-memory growth against `memory_bytes`; Python CPU, memory, swap, and process ceilings are applied only when `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree. The opt-in Python namespace root is read-only except for bounded private tmpfs locations; it is not a complete filesystem policy, and total process memory remains uncapped without cgroups. Seccomp and JavaScript/WASM isolation remain incomplete.
+5. The runtime captures bounded output and returns a structured `ExecutionResult`. Wasmtime enforces guest linear-memory growth against `memory_bytes`; Python CPU, memory, swap, and process ceilings are applied only when `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree. The opt-in supervisor pivots Python and WASM into a minimal rootfs (read-only `/usr`, bounded private tmpfs locations) with the old host root detached; when the kernel refuses the pivot it warns and falls back to the previous layout instead of failing closed. Total process memory remains uncapped without cgroups. Seccomp and JavaScript isolation remain incomplete.
 6. The API or CLI serializes the result as JSON for the caller.
 
 ## Workspace layout

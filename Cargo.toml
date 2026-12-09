@@ -19,6 +19,7 @@ members = [
     "crates/sandbox-agent",
     "crates/sandbox-cli",
     "crates/sandbox-supervisor",
+    "crates/sandbox-wasm-helper",
 ]
 resolver = "2"
 
@@ -82,8 +83,7 @@ libc = "0.2"
 capctl = "0.2"
 
 # WASM
-wasmtime = "28"
-wasi-common = "24"
+wasmtime = "51"
 
 # JS
 deno_core = "0.338"

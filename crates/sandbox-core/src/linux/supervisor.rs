@@ -195,8 +195,9 @@ pub fn harden_child(
     config: ChildIsolationConfig,
     workspace: &Path,
     runtime_root: &Path,
+    runtime: &Path,
 ) -> Result<(), SandboxError> {
-    harden_child_detailed(limits, config, workspace, runtime_root)
+    harden_child_detailed(limits, config, workspace, runtime_root, runtime)
         .map(|_| ())
         .map_err(|_| SandboxError::Isolation)
 }
@@ -212,8 +213,9 @@ pub fn harden_child_detailed(
     config: ChildIsolationConfig,
     workspace: &Path,
     runtime_root: &Path,
+    runtime: &Path,
 ) -> Result<SupervisorMounts, &'static str> {
-    let mounts = prepare_supervisor_mounts_detailed(workspace, runtime_root)?;
+    let mounts = prepare_supervisor_mounts_detailed(workspace, runtime_root, runtime)?;
     apply_resource_limits(limits).map_err(|_| "resource limits")?;
 
     prctl::set_no_new_privs().map_err(|_| "no_new_privs")?;
@@ -250,30 +252,31 @@ fn drop_capabilities() -> Result<(), SandboxError> {
 /// Runs after `CLONE_NEWNS` has been created in the child. It never changes
 /// mounts in the API process.
 ///
-/// * `/` becomes private, then is remounted read-only at the end.
-/// * `/tmp` and `/workspace` are private tmpfs mounts (16 MiB / 64 MiB), so
-///   executions cannot see each other's files or host `/tmp`.
-/// * `/sys` is a private tmpfs so host cgroup/device state is hidden.
-/// * `/dev` is a private tmpfs with only null/zero/full/random/urandom
-///   bind-mounted in.
-/// * `/proc` is a fresh procfs for the child's PID namespace.
-/// * The runtime root is bind-mounted and remounted read-only.
-///
-/// A minimal root filesystem (pivot_root) is still pending: host paths
-/// outside these mounts remain visible read-only through `/` until then.
-/// That is a known limitation, not a claim of a complete filesystem policy.
+/// The preferred layout is a pivot_root minimal rootfs: a tmpfs staging
+/// root is assembled with a read-only `/usr` (the runtime root), private
+/// `/tmp` (16 MiB) and `/workspace` (64 MiB) tmpfs mounts, a minimal
+/// `/dev`, a fresh procfs (or `/proc` masked to `/proc/self`), an empty
+/// `/etc`, and top-level `/bin`/`/lib`/`/lib64`/`/sbin` links recreated
+/// into `/usr` (usrmerged systems) or bind-mounted read-only. The child
+/// then pivots into that root and the old host root is detached, so host
+/// paths outside those mounts are not visible at all. When the kernel
+/// refuses the pivot, the child keeps the previous layout — the same
+/// mounts built directly over the visible host root, with `/` remounted
+/// read-only where the environment allows — and the supervisor warns;
+/// see `SupervisorMounts::pivot_root`.
 #[cfg(target_os = "linux")]
 pub fn prepare_supervisor_mounts(
     workspace: &Path,
     runtime_root: &Path,
+    runtime: &Path,
 ) -> Result<(), SandboxError> {
-    prepare_supervisor_mounts_detailed(workspace, runtime_root)
+    prepare_supervisor_mounts_detailed(workspace, runtime_root, runtime)
         .map(|_| ())
         .map_err(|_| SandboxError::Isolation)
 }
 
 /// Outcome of [`prepare_supervisor_mounts_detailed`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupervisorMounts {
     /// True when a fresh procfs could not be mounted and `/proc` was
     /// masked to the child's own `/proc/self` instead. This happens in
@@ -282,14 +285,37 @@ pub struct SupervisorMounts {
     /// `/proc/meminfo`, and other host proc files are unavailable rather
     /// than visible — a documented degradation, not a silent one.
     pub proc_masked: bool,
-    /// True when `/` could be remounted read-only. Some environments lock
-    /// the root mount, in which case host paths owned by the launching uid
-    /// remain writable to the child (it still runs as an unprivileged host
-    /// uid, with `/tmp`, `/workspace`, `/sys`, `/dev`, and `/usr` all
-    /// privately mounted or read-only). A complete filesystem policy needs
-    /// the pending pivot_root minimal rootfs.
+    /// True when `/` could be remounted read-only (legacy layout only;
+    /// always true after a pivot, where the old root is detached).
+    /// Some environments lock the root mount, in which case host paths
+    /// owned by the launching uid remain writable to the child (it still
+    /// runs as an unprivileged host uid, with `/tmp`, `/workspace`,
+    /// `/sys`, `/dev`, and `/usr` all privately mounted or read-only).
+    /// A complete filesystem policy needs the pivot_root minimal rootfs.
     pub root_readonly: bool,
+    /// True when the child now runs under the pivot_root minimal rootfs
+    /// and the old host root is detached. False when the kernel refused
+    /// the pivot and the child keeps the legacy layout over the visible
+    /// host root; the supervisor warns in that case, and the escape
+    /// tests stay `#[ignore]`d until a host where the pivot succeeds.
+    pub pivot_root: bool,
+    /// Path of the runtime binary inside the child's mount namespace.
+    /// A runtime outside the runtime root (for example the WASM helper,
+    /// which lives in the build directory) is bind-mounted to
+    /// `/cortexenv-runtime`; a runtime inside the runtime root keeps its
+    /// path.
+    pub runtime_path: std::path::PathBuf,
 }
+
+/// Staging path (on the host root, under `/tmp`) where the minimal
+/// rootfs is assembled before the pivot.
+const NEW_ROOT_STAGING: &str = "/tmp/.cortexenv-newroot";
+/// Directory inside the new root that the old root is pivoted onto;
+/// removed after the pivot.
+const PIVOT_OLD_DIR: &str = ".old";
+/// In-root path a runtime binary outside the runtime root is
+/// bind-mounted to.
+const OUT_OF_ROOT_RUNTIME_PATH: &str = "/cortexenv-runtime";
 
 /// Prepare the isolated mount table, reporting which mount failed.
 ///
@@ -299,6 +325,7 @@ pub struct SupervisorMounts {
 pub fn prepare_supervisor_mounts_detailed(
     workspace: &Path,
     runtime_root: &Path,
+    runtime: &Path,
 ) -> Result<SupervisorMounts, &'static str> {
     if !workspace.is_dir() || !runtime_root.is_dir() {
         return Err("missing workspace or runtime root");
@@ -313,88 +340,54 @@ pub fn prepare_supervisor_mounts_detailed(
     )
     .map_err(|_| "root private propagation")?;
 
-    fs::create_dir_all("/workspace").map_err(|_| "create /workspace")?;
-    mount(
-        Some("tmpfs"),
-        Path::new("/tmp"),
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-        Some("size=16777216,mode=1777"),
-    )
-    .map_err(|_| "tmpfs /tmp")?;
-    mount(
-        Some("tmpfs"),
-        Path::new("/workspace"),
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
-        Some("size=67108864,mode=1777"),
-    )
-    .map_err(|_| "tmpfs /workspace")?;
-    mount(
-        Some("tmpfs"),
-        Path::new("/sys"),
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
-        Some("size=1048576,mode=555"),
-    )
-    .map_err(|_| "tmpfs /sys")?;
-
-    mount(
-        Some("tmpfs"),
-        Path::new("/dev"),
-        Some("tmpfs"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
-        Some("size=1048576,mode=755"),
-    )
-    .map_err(|_| "tmpfs /dev")?;
-    for device in ["null", "zero", "full", "random", "urandom"] {
-        let target = Path::new("/dev").join(device);
-        fs::File::create(&target).map_err(|_| "create /dev node")?;
-        let source = Path::new("/dev").join(device);
-        mount(
-            Some(&source),
-            &target,
-            None::<&str>,
-            MsFlags::MS_BIND,
-            None::<&str>,
+    // Assemble the minimal rootfs under a staging tmpfs and try to pivot
+    // into it. On any failure, fall back to the legacy layout (below)
+    // with a warning from the supervisor binary.
+    let staging = Path::new(NEW_ROOT_STAGING);
+    let mut pivoted = false;
+    let mut proc_masked = false;
+    let mut runtime_path = runtime.to_path_buf();
+    if fs::create_dir_all(staging).is_ok()
+        && mount(
+            Some("tmpfs"),
+            staging,
+            Some("tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some("size=1048576,mode=755"),
         )
-        .map_err(|_| "bind /dev node")?;
+        .is_ok()
+    {
+        let _ = fs::create_dir_all(staging.join(PIVOT_OLD_DIR));
+        match mount_rootfs_tree(staging, runtime_root, runtime) {
+            Ok((masked, translated)) => {
+                proc_masked = masked;
+                if try_pivot_root(staging) {
+                    pivoted = true;
+                    runtime_path = translated;
+                }
+            }
+            Err(_) => { /* fall through to the legacy layout */ }
+        }
+        if !pivoted {
+            // Hide the abandoned staging mount before building the legacy
+            // layout over /tmp.
+            let _ = nix::mount::umount2(staging, nix::mount::MntFlags::MNT_DETACH);
+        }
+    }
+    if pivoted {
+        return Ok(SupervisorMounts {
+            proc_masked,
+            root_readonly: true,
+            pivot_root: true,
+            runtime_path,
+        });
     }
 
-    // A fresh procfs for the child's PID namespace. Some environments block
-    // procfs remounts; when that happens, mask /proc with an empty tmpfs
-    // and expose only the child's own /proc/self (bound from the host proc
-    // before it is hidden), so host processes stay unenumerable.
-    let proc_masked = match mount(
-        Some("proc"),
-        Path::new("/proc"),
-        Some("proc"),
-        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
-        None::<&str>,
-    ) {
-        Ok(()) => false,
-        Err(_) => {
-            mask_proc_to_self_only()?;
-            true
-        }
-    };
-
-    mount(
-        Some(runtime_root),
-        runtime_root,
-        None::<&str>,
-        MsFlags::MS_BIND | MsFlags::MS_REC,
-        None::<&str>,
-    )
-    .map_err(|_| "bind runtime root")?;
-    mount(
-        None::<&Path>,
-        runtime_root,
-        None::<&str>,
-        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_REC,
-        None::<&str>,
-    )
-    .map_err(|_| "remount runtime root read-only")?;
+    // Legacy layout: the same mounts built directly over the visible
+    // host root.
+    let (masked, translated) = mount_rootfs_tree(Path::new("/"), runtime_root, runtime)?;
+    proc_masked = masked;
+    runtime_path = translated;
 
     // Non-recursive: the tmpfs mounts above keep their own flags. Some
     // environments lock the root mount; when the remount is refused, the
@@ -413,46 +406,301 @@ pub fn prepare_supervisor_mounts_detailed(
     Ok(SupervisorMounts {
         proc_masked,
         root_readonly,
+        pivot_root: false,
+        runtime_path,
     })
+}
+
+/// Build the isolated mount tree under `root`: `/` for the legacy layout,
+/// the staging tmpfs for the pivot layout.
+///
+/// * `{root}/tmp` and `{root}/workspace` are private tmpfs mounts
+///   (16 MiB / 64 MiB); `{root}/sys` is a private tmpfs so host
+///   cgroup/device state is hidden.
+/// * `{root}/dev` is a private tmpfs with only null/zero/full/
+///   random/urandom bind-mounted in.
+/// * `{root}/proc` is a fresh procfs for the child's PID namespace, or
+///   masked to `/proc/self` where the environment refuses a procfs mount.
+/// * The runtime root is bind-mounted read-only at `{root}/usr`.
+/// * Top-level symlinks of the host root that point into `/usr`
+///   (`/bin`, `/lib`, `/lib64`, `/sbin` on usrmerged systems) are
+///   recreated pointing at `{root}/usr/...`; real directories are
+///   bind-mounted read-only instead, so the dynamic loader path
+///   embedded in the runtime binary keeps resolving.
+/// * A runtime binary outside the runtime root is bind-mounted to
+///   `{root}/cortexenv-runtime`.
+///
+/// Returns `(proc_masked, runtime_path_inside_root)`.
+#[cfg(target_os = "linux")]
+fn mount_rootfs_tree(
+    root: &Path,
+    runtime_root: &Path,
+    runtime: &Path,
+) -> Result<(bool, std::path::PathBuf), &'static str> {
+    let tmp = root.join("tmp");
+    let workspace = root.join("workspace");
+    let sys = root.join("sys");
+    let dev = root.join("dev");
+    let proc = root.join("proc");
+    let usr = root.join("usr");
+    let etc = root.join("etc");
+    for dir in [&tmp, &workspace, &sys, &dev, &proc, &usr, &etc] {
+        fs::create_dir_all(dir).map_err(|_| "create rootfs directory")?;
+    }
+
+    mount(
+        Some("tmpfs"),
+        &tmp,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("size=16777216,mode=1777"),
+    )
+    .map_err(|_| "tmpfs /tmp")?;
+    mount(
+        Some("tmpfs"),
+        &workspace,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some("size=67108864,mode=1777"),
+    )
+    .map_err(|_| "tmpfs /workspace")?;
+    mount(
+        Some("tmpfs"),
+        &sys,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
+        Some("size=1048576,mode=555"),
+    )
+    .map_err(|_| "tmpfs /sys")?;
+
+    mount(
+        Some("tmpfs"),
+        &dev,
+        Some("tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC,
+        Some("size=1048576,mode=755"),
+    )
+    .map_err(|_| "tmpfs /dev")?;
+    for device in ["null", "zero", "full", "random", "urandom"] {
+        let target = dev.join(device);
+        fs::File::create(&target).map_err(|_| "create /dev node")?;
+        let source = Path::new("/dev").join(device);
+        mount(
+            Some(&source),
+            &target,
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .map_err(|_| "bind /dev node")?;
+    }
+
+    // A fresh procfs for the child's PID namespace. Some environments block
+    // procfs remounts; when that happens, mask /proc with an empty tmpfs
+    // and expose only the child's own /proc/self (bound from the host proc
+    // before it is hidden), so host processes stay unenumerable.
+    let proc_masked = match mount(
+        Some("proc"),
+        &proc,
+        Some("proc"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NOEXEC | MsFlags::MS_NODEV,
+        None::<&str>,
+    ) {
+        Ok(()) => false,
+        Err(_) => {
+            mask_proc_to_self_only(root)?;
+            true
+        }
+    };
+
+    mount(
+        Some(runtime_root),
+        &usr,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .map_err(|_| "bind runtime root")?;
+    mount(
+        None::<&Path>,
+        &usr,
+        None::<&str>,
+        MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .map_err(|_| "remount runtime root read-only")?;
+
+    replicate_top_level_links(root)?;
+    let runtime_path = bind_runtime_into_rootfs(root, runtime_root, runtime)?;
+    Ok((proc_masked, runtime_path))
+}
+
+/// Recreate the host root's top-level `/bin`, `/lib`, `/lib64`, `/sbin`
+/// entries inside `root`, so the dynamic loader path embedded in the
+/// runtime binary keeps resolving after a pivot.
+///
+/// On usrmerged systems these are symlinks into `/usr` (which the new
+/// root binds); the link is recreated pointing at the same relative
+/// target. On non-usrmerged systems a real directory is bind-mounted
+/// read-only instead. Links pointing anywhere else are left out: they
+/// would dangle after the pivot. Skipped entirely for the legacy layout
+/// (`root == /`), where the host entries already exist.
+#[cfg(target_os = "linux")]
+fn replicate_top_level_links(root: &Path) -> Result<(), &'static str> {
+    if root == Path::new("/") {
+        return Ok(());
+    }
+    for name in ["bin", "lib", "lib64", "sbin"] {
+        let host = Path::new("/").join(name);
+        let target = root.join(name);
+        let Ok(meta) = fs::symlink_metadata(&host) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            let link_target = fs::read_link(&host).map_err(|_| "read host symlink")?;
+            // Only replicate links that stay inside /usr (the part of the
+            // host root the new root binds). A link elsewhere would
+            // dangle after the pivot.
+            if link_target.starts_with("usr") || link_target.starts_with("/usr") {
+                let _ = fs::remove_file(&target);
+                std::os::unix::fs::symlink(&link_target, &target)
+                    .map_err(|_| "recreate top-level symlink")?;
+            }
+        } else if meta.is_dir() {
+            fs::create_dir_all(&target).map_err(|_| "create top-level dir")?;
+            mount(
+                Some(&host),
+                &target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REC,
+                None::<&str>,
+            )
+            .map_err(|_| "bind top-level dir")?;
+            mount(
+                None::<&Path>,
+                &target,
+                None::<&str>,
+                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY | MsFlags::MS_REC,
+                None::<&str>,
+            )
+            .map_err(|_| "remount top-level dir read-only")?;
+        }
+    }
+    Ok(())
+}
+
+/// Decide the runtime binary's path inside the new root: unchanged when
+/// it already lives under the runtime root, otherwise
+/// `/cortexenv-runtime` (the caller bind-mounts the file there).
+fn translate_runtime_path(runtime_root: &Path, runtime: &Path) -> std::path::PathBuf {
+    if runtime.starts_with(runtime_root) {
+        runtime.to_path_buf()
+    } else {
+        std::path::PathBuf::from(OUT_OF_ROOT_RUNTIME_PATH)
+    }
+}
+
+/// Bind a runtime binary that lives outside the runtime root into the
+/// rootfs, and return its in-root path. A runtime inside the runtime
+/// root needs no bind: it is already reachable through the `/usr` bind.
+#[cfg(target_os = "linux")]
+fn bind_runtime_into_rootfs(
+    root: &Path,
+    runtime_root: &Path,
+    runtime: &Path,
+) -> Result<std::path::PathBuf, &'static str> {
+    let translated = translate_runtime_path(runtime_root, runtime);
+    if translated != Path::new(OUT_OF_ROOT_RUNTIME_PATH) {
+        return Ok(translated);
+    }
+    let target = root.join("cortexenv-runtime");
+    fs::File::create(&target).map_err(|_| "create runtime bind target")?;
+    mount(
+        Some(runtime),
+        &target,
+        None::<&str>,
+        MsFlags::MS_BIND,
+        None::<&str>,
+    )
+    .map_err(|_| "bind runtime binary")?;
+    Ok(translated)
+}
+
+/// Pivot into the assembled minimal rootfs at `new_root`.
+///
+/// The current working directory must be inside the new root before the
+/// call (done here), so the old root can be detached afterwards without
+/// stranding the process. Returns false on any failure; the caller falls
+/// back to the legacy layout. `pivot_root(2)` needs `CAP_SYS_CHROOT` in
+/// the user namespace that owns the mount namespace — the grandchild
+/// holds it here, before capability drop.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn try_pivot_root(new_root: &Path) -> bool {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let Ok(new_root_c) = CString::new(new_root.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let old_path = new_root.join(PIVOT_OLD_DIR);
+    let Ok(old_c) = CString::new(old_path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    if std::env::set_current_dir(new_root).is_err() {
+        return false;
+    }
+    // The libc crate does not expose pivot_root, so invoke the raw
+    // syscall: pivot_root(new_root, put_old), both as C strings.
+    // Returns 0 on success, -1 with errno on failure.
+    if unsafe { libc::syscall(libc::SYS_pivot_root, new_root_c.as_ptr(), old_c.as_ptr()) } != 0 {
+        return false;
+    }
+    if std::env::set_current_dir("/").is_err() {
+        return false;
+    }
+    let _ = nix::mount::umount2("/.old", nix::mount::MntFlags::MNT_DETACH);
+    let _ = fs::remove_dir("/.old");
+    true
 }
 
 /// Mask `/proc` to the child's own `/proc/self` only.
 ///
 /// Reads the child's host PID from the still-mounted host procfs, binds
-/// that one proc directory to a staging path on the private `/tmp` tmpfs,
-/// mounts an empty tmpfs over `/proc`, and binds the staged directory to
-/// `/proc/self`. Used only when a fresh procfs mount is refused.
+/// that one proc directory to a staging path on the private `{root}/tmp`
+/// tmpfs, mounts an empty tmpfs over `{root}/proc`, and binds the staged
+/// directory to `{root}/proc/self`. Used only when a fresh procfs mount
+/// is refused.
 #[cfg(target_os = "linux")]
-fn mask_proc_to_self_only() -> Result<(), &'static str> {
+fn mask_proc_to_self_only(root: &Path) -> Result<(), &'static str> {
     let stat = fs::read_to_string("/proc/self/stat").map_err(|_| "read /proc/self/stat")?;
     let host_pid: u32 = stat
         .split_whitespace()
         .next()
         .and_then(|first| first.parse().ok())
         .ok_or("parse host pid")?;
-    let staging = Path::new("/tmp/.proc-self");
-    fs::create_dir_all(staging).map_err(|_| "create /tmp/.proc-self")?;
+    let staging = root.join("tmp").join(".proc-self");
+    fs::create_dir_all(&staging).map_err(|_| "create /tmp/.proc-self")?;
     let source = Path::new("/proc").join(host_pid.to_string());
     mount(
         Some(&source),
-        staging,
+        &staging,
         None::<&str>,
         MsFlags::MS_BIND,
         None::<&str>,
     )
     .map_err(|_| "bind host proc dir")?;
+    let proc = root.join("proc");
     mount(
         Some("tmpfs"),
-        Path::new("/proc"),
+        &proc,
         Some("tmpfs"),
         MsFlags::MS_NOSUID | MsFlags::MS_NODEV | MsFlags::MS_NOEXEC,
         Some("size=1048576,mode=555"),
     )
     .map_err(|_| "tmpfs /proc")?;
-    fs::create_dir_all("/proc/self").map_err(|_| "create /proc/self")?;
+    fs::create_dir_all(proc.join("self")).map_err(|_| "create /proc/self")?;
     mount(
-        Some(staging),
-        Path::new("/proc/self"),
+        Some(&staging),
+        &proc.join("self"),
         None::<&str>,
         MsFlags::MS_BIND,
         None::<&str>,
@@ -598,8 +846,24 @@ mod tests {
         assert!(prepare_supervisor_mounts(
             Path::new("/definitely/missing/workspace"),
             Path::new("/definitely/missing/runtime"),
+            Path::new("/usr/bin/python3"),
         )
         .is_err());
+    }
+
+    #[test]
+    fn runtime_path_translation_keeps_in_root_runtimes_and_relocates_others() {
+        assert_eq!(
+            translate_runtime_path(Path::new("/usr"), Path::new("/usr/bin/python3")),
+            std::path::PathBuf::from("/usr/bin/python3")
+        );
+        assert_eq!(
+            translate_runtime_path(
+                Path::new("/usr"),
+                Path::new("/home/user/target/debug/cortexenv-wasm-helper")
+            ),
+            std::path::PathBuf::from("/cortexenv-runtime")
+        );
     }
 
     #[test]

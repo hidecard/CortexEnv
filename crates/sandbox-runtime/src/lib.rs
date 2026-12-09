@@ -57,7 +57,10 @@ const RUNTIME_PROFILES: [RuntimeProfile; 3] = [
         language: Language::Wasm,
         runtime: "wasmtime",
         input: RuntimeInput::WasmHex,
-        child_process: false,
+        // Out-of-process `cortexenv-wasm-helper` behind the supervisor
+        // when the Linux sandbox is enabled; in-process Wasmtime in
+        // trusted mode only.
+        child_process: true,
         timeout: true,
         memory_limit: true,
         network: "deny",
@@ -140,13 +143,20 @@ impl Runtime {
         artifact_dir: Option<&std::path::Path>,
     ) -> Result<ExecutionResult, SandboxError> {
         self.engine.validate(&request)?;
-        // In `restricted` mode only supervised Python may run; WASM and
-        // JavaScript are still in-process and are rejected. `hostile-code`
-        // rejects everything. The gate is per request so a deployment can
-        // serve health/metrics in `restricted` mode while execution stays
-        // fail-closed until the supervisor is available.
+        // In `restricted` mode only supervised runtimes may run: Python
+        // and WASM behind the native child supervisor (WASM via the
+        // `cortexenv-wasm-helper` binary); JavaScript is still in-process
+        // and is rejected. `hostile-code` rejects everything. The gate is
+        // per request so a deployment can serve health/metrics in
+        // `restricted` mode while execution stays fail-closed until the
+        // supervisor is available.
+        let supervisor_available = match request.language {
+            Language::Python => python::linux_supervisor_enabled(),
+            Language::Wasm => wasm::supervised_available(),
+            Language::JavaScript => false,
+        };
         SecurityMode::configured()?
-            .ensure_execution_allowed(request.language, python::linux_supervisor_enabled())?;
+            .ensure_execution_allowed(request.language, supervisor_available)?;
         log_execution_start(&request);
         match request.language {
             Language::Wasm => self.execute_wasm(request).await,
@@ -159,6 +169,13 @@ impl Runtime {
         &self,
         request: ExecutionRequest,
     ) -> Result<ExecutionResult, SandboxError> {
+        // Supervised path first: WASM behind the child supervisor when
+        // the Linux sandbox is enabled and both helper binaries resolve.
+        // Trusted mode without the supervisor keeps the in-process path.
+        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        if let Some((supervisor, helper)) = wasm::supervised_paths() {
+            return wasm::execute_wasm_supervised(&request, &supervisor, &helper).await;
+        }
         let started = Instant::now();
         let timed_out = Arc::new(AtomicBool::new(false));
         let timer_timed_out = Arc::clone(&timed_out);
@@ -217,7 +234,7 @@ mod tests {
         assert!(!python.hostile_code_boundary);
     }
 
-    // Wasmtime 28's Windows epoch-trap unwind path can abort the test process
+    // Wasmtime 51's Windows epoch-trap unwind path can abort the test process
     // instead of returning a trap. Linux keeps this deadline regression test;
     // Windows still builds and runs the non-timeout runtime tests.
     #[cfg(not(windows))]
@@ -246,5 +263,50 @@ mod tests {
             .await
             .unwrap();
         assert!(result.timed_out);
+    }
+
+    /// The `Runtime::execute` dispatch takes the supervised WASM path
+    /// when the Linux sandbox is enabled and both helper binaries
+    /// resolve. Skips (does not fail) where the supervisor binary is
+    /// unavailable; the env vars are removed before asserting so later
+    /// tests in this binary keep the default in-process path.
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    #[tokio::test]
+    async fn wasm_dispatch_uses_the_supervisor_when_enabled() {
+        let Some(supervisor) = python::supervisor_binary() else {
+            return;
+        };
+        // A minimal module with a `_start` that returns immediately.
+        let empty_start = concat!(
+            "0061736d01000000",
+            "010401600000",
+            "03020100",
+            "070a01065f73746172740000",
+            "0a040102000b"
+        );
+        std::env::set_var("CORTEXENV_ENABLE_LINUX_SANDBOX", "true");
+        std::env::set_var("CORTEXENV_SUPERVISOR", &supervisor);
+        let result = Runtime::default()
+            .execute(ExecutionRequest {
+                id: uuid::Uuid::new_v4(),
+                language: Language::Wasm,
+                code: empty_start.into(),
+                limits: ResourceLimits::default(),
+                network: NetworkPolicy::Deny,
+                artifacts: Vec::new(),
+            })
+            .await;
+        std::env::remove_var("CORTEXENV_ENABLE_LINUX_SANDBOX");
+        std::env::remove_var("CORTEXENV_SUPERVISOR");
+        let result = match result {
+            Ok(result) => result,
+            Err(SandboxError::Isolation) => {
+                eprintln!("skipping supervised test: supervisor isolation unavailable here");
+                return;
+            }
+            Err(error) => panic!("supervised WASM dispatch failed: {error:?}"),
+        };
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert!(!result.timed_out);
     }
 }
