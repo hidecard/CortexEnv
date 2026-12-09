@@ -482,9 +482,9 @@ impl PrincipalRequestRateLimiter {
 ///
 /// The single-job GET keeps the legacy `Running`/`Completed`/`Failed`
 /// shape for compatibility: queued/starting jobs read as `Running`,
-/// cancelled and timed-out jobs read as `Failed` with a clear message.
-/// The full lifecycle state is available from the record itself (list and
-/// cancel endpoints return it).
+/// cancelled, timed-out and non-zero-exit jobs read as `Failed` with a
+/// clear message. The full lifecycle state is available from the record
+/// itself (list and cancel endpoints return it).
 pub fn job_status(record: &JobRecord) -> JobStatus {
     match record.state {
         JobState::Queued | JobState::Starting | JobState::Running => JobStatus::Running,
@@ -494,6 +494,7 @@ pub fn job_status(record: &JobRecord) -> JobStatus {
             },
             None => JobStatus::Failed {
                 error: "completed job has no result".into(),
+                result: None,
             },
         },
         JobState::Failed => JobStatus::Failed {
@@ -501,15 +502,19 @@ pub fn job_status(record: &JobRecord) -> JobStatus {
                 .error
                 .clone()
                 .unwrap_or_else(|| "execution failed".into()),
+            result: record.result.clone(),
         },
         JobState::TimedOut => JobStatus::Failed {
             error: "execution timed out".into(),
+            result: record.result.clone(),
         },
         JobState::Cancelled => JobStatus::Failed {
             error: "execution was cancelled".into(),
+            result: record.result.clone(),
         },
         JobState::Expired => JobStatus::Failed {
             error: "execution expired".into(),
+            result: record.result.clone(),
         },
     }
 }
@@ -597,6 +602,14 @@ impl ApiMetrics {
             self.executions_resource_killed_total
                 .fetch_add(1, Ordering::Relaxed);
             crate::otel::OtelMetrics::global().record_timed_out();
+        } else if result.exit_code.map_or(false, |code| code != 0) {
+            // A non-zero exit is a failed execution, not a completed
+            // one (Phase 17): the program ran but reported failure.
+            // The dispatcher records the same outcome as a Failed job;
+            // this branch keeps the counters consistent for the sync
+            // path, which has no job record.
+            self.executions_failed_total.fetch_add(1, Ordering::Relaxed);
+            crate::otel::OtelMetrics::global().record_failed();
         } else {
             self.executions_completed_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -698,6 +711,13 @@ pub enum JobStatus {
     Failed {
         /// Sanitized failure message.
         error: String,
+        /// Structured execution result when one exists (Phase 17):
+        /// a non-zero exit keeps its exit code + stderr here so the
+        /// single-job GET (and the UI) can show the traceback, and a
+        /// timed-out job keeps its partial result. Absent for
+        /// cancels and for failures before any result existed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<ExecutionResult>,
     },
 }
 /// Build the API router.
@@ -1109,8 +1129,14 @@ fn router_with_options(
 /// state. Tests use this to inject a fake agent session runner;
 /// production goes through `router_with_options`.
 fn router_from_state(state: Arc<AppState>) -> (Router, Arc<AppState>) {
+    // tower_governor 0.4.3's `per_second(n)` sets the *period* to n
+    // seconds — one token per n seconds — not n requests per second
+    // (verified against the crate source: `per_second` assigns
+    // `period = Duration::from_secs(seconds)`). The old
+    // `.per_second(10)` was really 1 request / 10 s sustained, burst
+    // 20. 10 req/s sustained is one token per 100 ms; burst stays 20.
     let rate_limit = GovernorConfigBuilder::default()
-        .per_second(10)
+        .per_millisecond(100)
         .burst_size(20)
         .key_extractor(GlobalKeyExtractor)
         .finish()
@@ -1389,6 +1415,27 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                     Some(id),
                     None,
                     Some("execution timed out".into()),
+                );
+            } else if let Some(code) = exec_result.exit_code.filter(|code| *code != 0) {
+                // A non-zero exit is a failed job, not a completed one
+                // (Phase 17): the result (exit code + stderr) is kept
+                // on the record so list/detail callers still see it,
+                // and the error names the exit code. Metrics were
+                // already counted by `record_result` above, so no
+                // second `record_failure` here.
+                let _ = state.jobs.transition(
+                    &id,
+                    JobState::Failed,
+                    Some(exec_result),
+                    Some(format!("execution exited with code {code}")),
+                );
+                state.record_audit(
+                    &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
+                    None,
+                    audit_kinds::EXECUTION_FAILED,
+                    Some(id),
+                    None,
+                    Some(format!("execution exited with code {code}")),
                 );
             } else {
                 let _ = state
@@ -3053,6 +3100,55 @@ mod tests {
         assert!(response.headers().contains_key(REQUEST_ID_HEADER));
     }
 
+    #[tokio::test]
+    async fn global_rate_limiter_allows_ten_requests_per_second() {
+        // Phase 17 regression test. The global governor is burst 20,
+        // sustained 10 req/s. The old config `.per_second(10)` was
+        // really 1 req / 10 s (tower_governor 0.4.3's `per_second(n)`
+        // sets a *period* of n seconds), so a burst drained the bucket
+        // and nothing refilled for 10 s. This test discriminates the
+        // two configs: after exhausting the burst, 1.1 s must refill
+        // ~11 tokens (10 req/s) — with the old config it refills none.
+        let app = router(Arc::new(Runtime::default()));
+        let health = || {
+            app.clone().oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+        };
+        let mut ok = 0;
+        let mut limited = 0;
+        for _ in 0..30 {
+            match health().await.unwrap().status() {
+                StatusCode::OK => ok += 1,
+                StatusCode::TOO_MANY_REQUESTS => limited += 1,
+                other => panic!("unexpected /health status {other}"),
+            }
+        }
+        // Burst is 20: a 30-request burst must exhaust it and 429.
+        assert!(
+            limited >= 3,
+            "burst of 30 must hit the limiter: ok={ok} limited={limited}"
+        );
+        assert!(
+            ok >= 15,
+            "burst of 20 must be honoured: ok={ok} limited={limited}"
+        );
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let mut refilled = 0;
+        for _ in 0..10 {
+            if health().await.unwrap().status() == StatusCode::OK {
+                refilled += 1;
+            }
+        }
+        assert_eq!(
+            refilled, 10,
+            "10 req/s must refill ~11 tokens in 1.1 s (old 1 req / 10 s config refills 0)"
+        );
+    }
+
     #[test]
     fn metrics_render_includes_phase7_counters() {
         // New Phase 7 counters start at zero and render in Prometheus
@@ -3116,6 +3212,35 @@ mod tests {
         let rendered = metrics.render();
         assert!(rendered.contains("cortexenv_executions_completed_total 1"));
         assert!(rendered.contains("cortexenv_executions_resource_killed_total 1"));
+    }
+
+    #[test]
+    fn nonzero_exit_counts_as_failed_not_completed() {
+        // Phase 17: a non-zero exit is a failed execution. The
+        // counters must agree with the job state (Failed), not count
+        // the run as completed.
+        let metrics = ApiMetrics::default();
+        let result = sandbox_common::ExecutionResult {
+            id: Uuid::new_v4(),
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "Traceback (most recent call last):\nRuntimeError: boom\n".into(),
+            timed_out: false,
+            duration_ms: 3,
+            completed_at: chrono::Utc::now(),
+            artifacts: Vec::new(),
+        };
+        metrics.record_result(&result);
+        let rendered = metrics.render();
+        assert!(rendered.contains("cortexenv_executions_failed_total 1"));
+        assert!(rendered.contains("cortexenv_executions_completed_total 0"));
+        // Exit 0 still counts as completed.
+        let mut ok = result.clone();
+        ok.exit_code = Some(0);
+        metrics.record_result(&ok);
+        let rendered = metrics.render();
+        assert!(rendered.contains("cortexenv_executions_completed_total 1"));
+        assert!(rendered.contains("cortexenv_executions_failed_total 1"));
     }
 
     #[tokio::test]
@@ -5048,6 +5173,82 @@ mod tests {
             value["result"]["stdout"].as_str().unwrap(),
             "hello\n",
             "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_job_nonzero_exit_reports_failed() {
+        // Phase 17 regression test: a program that exits non-zero is a
+        // failed job, not a completed one. The exit code and stderr are
+        // preserved on the record, and the single-job GET names the
+        // exit code in its error.
+        let app = router(Arc::new(Runtime::default()));
+        let (status, id) = submit_async(
+            app.clone(),
+            python_body("raise RuntimeError(\"boom\")"),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("job id");
+        let value = wait_for_status(app.clone(), id, "failed", 100).await;
+        assert!(
+            value["error"]
+                .as_str()
+                .unwrap()
+                .contains("execution exited with code 1"),
+            "{value}"
+        );
+        // Phase 17: the failed shape keeps the result, so the single-job
+        // GET exposes the exit code and the traceback directly.
+        assert_eq!(value["result"]["exit_code"].as_i64().unwrap(), 1);
+        assert!(
+            value["result"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("RuntimeError"),
+            "{value}"
+        );
+        // The list endpoint returns the full record: state failed,
+        // result kept with the exit code and the traceback.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/executions?limit=100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let record = page["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|job| job["id"].as_str() == Some(&id.to_string()))
+            .expect("failed job must be listed");
+        assert_eq!(record["state"].as_str().unwrap(), "failed");
+        assert_eq!(record["result"]["exit_code"].as_i64().unwrap(), 1);
+        assert!(
+            record["result"]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("RuntimeError"),
+            "{record}"
+        );
+        assert!(
+            record["error"]
+                .as_str()
+                .unwrap()
+                .contains("execution exited with code 1"),
+            "{record}"
         );
     }
 

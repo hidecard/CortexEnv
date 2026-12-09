@@ -152,14 +152,17 @@ export interface ExecutionResultV1 {
  * The server collapses states: queued/starting/running all read as
  * "running"; timed_out/cancelled/expired all read as failed with a fixed
  * message ("execution timed out" / "execution was cancelled" /
- * "execution expired"). The stream may additionally send
- * {"status":"not_found"} when the job disappears; that frame is not part
- * of this union and followJob() maps it to a failed status.
+ * "execution expired"). Since Phase 17 a non-zero exit also reads as
+ * failed ("execution exited with code N") and the failed shape keeps the
+ * result (exit code + stderr) when one exists. The stream may
+ * additionally send {"status":"not_found"} when the job disappears; that
+ * frame is not part of this union and followJob() maps it to a failed
+ * status.
  */
 export type JobStatus =
   | { status: "running" }
   | { status: "completed"; result: ExecutionResult }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string; result?: ExecutionResult };
 
 export interface JobRequest {
   id: string;

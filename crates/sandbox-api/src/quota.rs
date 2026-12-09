@@ -190,7 +190,7 @@ impl DurableQuota {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             serde_json::to_vec_pretty(&*state).map_err(|e| StoreError::Io(e.to_string()))?
         };
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let tmp = crate::durable::unique_tmp_path(&path);
         fs::write(&tmp, &bytes).map_err(|e| StoreError::Io(e.to_string()))?;
         if let Ok(file) = fs::File::open(&tmp) {
             let _ = file.sync_all();

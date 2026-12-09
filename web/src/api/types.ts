@@ -100,7 +100,7 @@ export interface ExecutionResultV1 {
 export type JobStatus =
   | { status: "running" }
   | { status: "completed"; result: ExecutionResult }
-  | { status: "failed"; error: string };
+  | { status: "failed"; error: string; result?: ExecutionResult };
 
 export interface JobRequest {
   id: string;

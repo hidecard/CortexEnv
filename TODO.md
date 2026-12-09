@@ -367,8 +367,8 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Jobs, files, artifacts, audit events restart ပြီးနောက် survive ဖြစ်ပြီး — Phase 5 durable store + G4/G5 round-trip proof (Phase 10)
 - [x] Backup/restore tested ဖြစ်ပြီး — G4/G5 on pilot data (Phase 10)
 - [ ] Monitoring, alerts, runbooks ပြီးပြီး — OPEN: written (Phase 7) but not evaluated against live Prometheus and not drilled on a staging host (Phase 10)
-- [ ] GUI တွင် login, upload, execution, output, history, export ပြည့်စုံပြီး — PARTIAL (Phase 16): browser E2E now covers login, execution, output, history, export (`npm run test:e2e` green); upload flow in the browser NOT yet E2E-tested; Parquet analysis unavailable; WS auth falls back to polling (Phase 10)
-- [ ] Error/reconnect behavior tested ဖြစ်ပြီး — PARTIAL (Phase 16): error paths now browser + API E2E covered (bad credential, timeout, cancel, rate-limit, 404/400/401); WS reconnect behaviour still NOT browser-tested
+- [ ] GUI တွင် login, upload, execution, output, history, export ပြည့်စုံပြီး — PARTIAL (Phase 16 + 17): browser E2E now covers login, execution, output, history, export (`npm run test:e2e` green) and upload flow (Phase 17: `web/tests/e2e/upload.spec.ts` — CSV/JSON upload with counts + preview, bad-type/parquet rejection, remove; 3 tests passing); Parquet analysis unavailable; WS auth falls back to polling (Phase 10)
+- [ ] Error/reconnect behavior tested ဖြစ်ပြီး — PARTIAL (Phase 16 + 17): error paths now browser + API E2E covered (bad credential, timeout, cancel, rate-limit, 404/400/401); WS reconnect behaviour still NOT browser-tested — the browser never holds a live WS (no auth headers, so it polls; the polling fallback IS covered by the run specs), so a reconnect is not simulable in this setup
 - [x] Privacy, retention, deletion, acceptable-use policy ထုတ်ပြန်ပြီး — docs/pilot/notice.md (Phase 10)
 - [x] Installation/upgrade documentation ပြီးပြီး — quickstart + operations upgrade runbook + pilot bring-up docs (Phase 10; staging-host install not yet exercised)
 - [ ] Reference product trusted pilot အောင်မြင်ပြီး — OPEN: pilot has not run yet; gate passes in this VM but must be re-run on the staging host first (Phase 10)
@@ -381,7 +381,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [ ] Shell/Bash
 - [ ] R/Julia
 - [ ] C/C++/Rust/Go build profiles
-- [ ] Notebook execution
+- [x] Notebook execution — Phase 14/15: `integrations/jupyter/` ipykernel `CortexEnvKernel`, cells via `POST /v1/execute`, stateful cells (history replay, 64 cells / 64 KiB cap, `%reset`); 17 tests incl. 2 real-kernel end-to-end + live cell against the real server
 - [ ] Separate build environment and run environment
 
 ## Deployment expansion

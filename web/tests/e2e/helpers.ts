@@ -2,16 +2,14 @@
 // context (fresh sessionStorage), so tests are independent; jobs are
 // distinguished by a unique marker printed to stdout.
 //
-// RATE LIMIT NOTE (server bug, see docs/frontend-e2e.md): the live API's
-// global limiter is configured `.per_second(10).burst_size(20)`, but in
-// tower_governor 0.4.3 `per_second(n)` sets a *period* of n seconds —
-// the effective limit is burst 20, sustained 1 request / 10 s. A whole
-// suite therefore drains the bucket. These helpers retry 429s (honouring
-// `x-ratelimit-after`) wherever the app does not already tolerate them
-// (job polling swallows transient errors; single-shot loads do not), and
-// history/usage specs seed their data via the API instead of a UI run
-// each. `npm run test:e2e` also starts a fresh server per spec file so
-// each file gets a full burst.
+// RATE LIMIT NOTE (Phase 17 fixed the server bug, see
+// docs/frontend-e2e.md): the global limiter is burst 20, sustained
+// 10 req/s (one token per 100 ms). These helpers still retry 429s
+// (honouring `x-ratelimit-after`) wherever the app does not already
+// tolerate them (job polling swallows transient errors; single-shot
+// loads do not), and history/usage specs seed their data via the API
+// instead of a UI run each. `npm run test:e2e` also starts a fresh
+// server per spec file so each file gets a full burst.
 
 import {
   expect,
@@ -27,8 +25,8 @@ export const E2E_API_URL =
 /** English text the app shows for a 429 (error.rate_limited). */
 export const RATE_LIMIT_TEXT = "Too many requests. Please wait a moment and try again.";
 
-/** One refill tick of the server's global limiter (1 req / 10 s). */
-const REFILL_WAIT_MS = 11_000;
+/** One refill tick of the server's global limiter (burst 20 refills in 2 s at 10 req/s). */
+const REFILL_WAIT_MS = 2_000;
 
 /** Short unique marker, e.g. `e2e-a1b2c3d4`. Safe to print from Python. */
 export function marker(prefix = "e2e"): string {

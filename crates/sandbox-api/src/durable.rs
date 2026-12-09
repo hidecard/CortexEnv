@@ -33,10 +33,30 @@ use std::{
     collections::VecDeque,
     fs,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
+
+/// Unique tmp path for an atomic tmp+rename write (Phase 17).
+///
+/// The old `tmp-{pid}` name was shared by every concurrent persist of
+/// the same file: two threads writing it raced, and the loser's
+/// `rename` failed with ENOENT — surfaced as a 500 on cancel, because
+/// the rate-limiter fix let the cancel land while the worker was still
+/// persisting the job's first transitions. A process-wide counter
+/// makes every tmp name unique, so concurrent persists can only
+/// last-writer-win, never fail. Used by the job, idempotency,
+/// project, and quota stores.
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn unique_tmp_path(path: &Path) -> PathBuf {
+    let n = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    path.with_extension(format!("tmp-{}-{n}", std::process::id()))
+}
 
 /// Current on-disk schema version.
 pub const SCHEMA_VERSION: u32 = 2;
@@ -302,7 +322,7 @@ impl JobStore {
             return Ok(());
         };
         let bytes = serde_json::to_vec_pretty(record).map_err(|e| StoreError::Io(e.to_string()))?;
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let tmp = unique_tmp_path(&path);
         fs::write(&tmp, &bytes).map_err(|e| StoreError::Io(e.to_string()))?;
         if let Ok(file) = fs::File::open(&tmp) {
             let _ = file.sync_all();
@@ -616,7 +636,7 @@ impl JobStore {
             return Ok(());
         };
         let bytes = serde_json::to_vec_pretty(&entry).map_err(|e| StoreError::Io(e.to_string()))?;
-        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        let tmp = unique_tmp_path(&path);
         fs::write(&tmp, &bytes).map_err(|e| StoreError::Io(e.to_string()))?;
         fs::rename(&tmp, &path).map_err(|e| StoreError::Io(e.to_string()))?;
         Ok(())
@@ -1102,6 +1122,39 @@ mod tests {
             store.transition(&id, JobState::Queued, None, None),
             Err(StoreError::IllegalTransition { .. })
         ));
+    }
+
+    #[test]
+    fn concurrent_persists_of_one_job_never_fail() {
+        // Phase 17: the old shared `tmp-{pid}` name made concurrent
+        // persists of one job race — the loser's rename failed with
+        // ENOENT and cancel returned 500 (the rate-limiter fix let the
+        // cancel land while the worker was still persisting the job's
+        // first transitions, which is why E2E only saw it then).
+        // Every persist now uses a unique tmp name, so hammering
+        // request_cancel (which persists) from many threads must never
+        // error, and the persisted file must carry the cancel flag.
+        let dir = temp_data_dir();
+        let store = std::sync::Arc::new(JobStore::open(&dir, 10).unwrap());
+        let rec = record("print(1)");
+        let id = rec.id;
+        assert!(store.insert_queued(rec).unwrap());
+        let mut handles = Vec::new();
+        for _ in 0..16 {
+            let store = std::sync::Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for _ in 0..25 {
+                    store.request_cancel(&id).unwrap();
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        let reopened = JobStore::open(&dir, 10).unwrap();
+        let persisted = reopened.get(&id).expect("job must survive");
+        assert!(persisted.cancel_requested);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

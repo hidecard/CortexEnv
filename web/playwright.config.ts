@@ -4,11 +4,10 @@
 // - The `api` project drives the same flows at the HTTP level with no
 //   browser (Playwright `request` fixture) — the fallback when no
 //   browser binary is available; see tests/e2e/api.spec.ts.
-// - The API server is the prebuilt debug binary
-//   `../target/debug/cortexenv-server` (the working tree does not
-//   currently compile — see docs/frontend-e2e.md). Rebuild it with
-//   `cargo build -p sandbox-api --bin cortexenv-server` once the tree
-//   is green; the tests pick the binary up automatically.
+// - The API server is the debug binary
+//   `../target/debug/cortexenv-server` (rebuilt from the working tree;
+//   see docs/frontend-e2e.md). The tests pick the binary up
+//   automatically.
 // - Servers are started by Playwright (webServer below), one fresh API
 //   server per `playwright test` invocation (fresh rate-limit bucket —
 //   see docs/frontend-e2e.md). `reuseExistingServer` is false on
@@ -36,7 +35,7 @@ const apiServer = {
   command: path.resolve(repoRoot, "target", "debug", "cortexenv-server"),
   url: `${E2E_API_URL}/health`,
   // No reuse: a reused server may already have a drained rate-limit
-  // bucket (burst 20, 1 req / 10 s sustained). Each Playwright run gets
+  // bucket (burst 20, 10 req/s sustained). Each Playwright run gets
   // a fresh server — and a fresh bucket. Kill any server already on
   // 18080/4173 before running.
   reuseExistingServer: false,

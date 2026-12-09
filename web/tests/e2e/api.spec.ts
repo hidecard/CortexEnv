@@ -125,7 +125,7 @@ test("async execute completes and appears in history", async ({ request }) => {
   expect(found?.state).toBe("completed");
 });
 
-test("async execute records a non-zero exit as completed, traceback in stderr", async ({ request }) => {
+test("async execute records a non-zero exit as failed, traceback in stderr", async ({ request }) => {
   const m = marker("fail");
   const res = await apiCall(() =>
     request.post(`${E2E_API_URL}/v1/execute/async`, {
@@ -135,10 +135,11 @@ test("async execute records a non-zero exit as completed, traceback in stderr", 
   );
   expect(res.status()).toBe(202);
   const jobId = (await res.json()) as string;
-  // Server behaviour (see docs/frontend-e2e.md): a non-zero exit is NOT
-  // a failed job — only infrastructure errors, timeouts and cancels
-  // reach Failed. The failure is visible in result.exit_code / stderr.
-  const done = await pollJob(request, jobId, "completed");
+  // Phase 17: a non-zero exit is a failed job — the error names the
+  // exit code, and the failed shape keeps the result (exit code +
+  // traceback) so the UI can still show it.
+  const done = await pollJob(request, jobId, "failed");
+  expect(done.error).toContain("execution exited with code 1");
   const result = done.result as { exit_code: number; stdout: string; stderr: string };
   expect(result.exit_code).toBe(1);
   expect(result.stderr).toContain(`boom ${m}`);

@@ -20,10 +20,11 @@ test("a run whose code raises reports the traceback in stderr", async ({ page })
   const m = marker();
   await loginWithRetry(page);
   const status = await runCodeToTerminal(page, `raise ValueError("boom ${m}")`);
-  // Server behaviour (see docs/frontend-e2e.md): a non-zero exit is a
-  // "completed" job, not "failed" — the failure surfaces as exit code 1
-  // and the traceback in the console's stderr block.
-  expect(status).toContain("completed");
+  // Phase 17: a non-zero exit is a "failed" job — the failure surfaces
+  // as the exit code in the status line, and the traceback stays
+  // visible in the console's stderr block (the failed shape keeps the
+  // result).
+  expect(status).toContain("failed");
   await expect(page.locator(".console-body")).toContainText(`boom ${m}`);
 });
 

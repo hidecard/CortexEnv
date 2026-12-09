@@ -82,10 +82,10 @@ paths:
         - $ref: '#/components/parameters/ExecutionId'
       responses:
         '200':
-          description: Current job state.
+          description: Current job state (JobStatus: running, completed with result, or failed with error and — since Phase 17 — the result when one exists, e.g. a non-zero exit keeps its exit code + stderr).
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ExecutionResultV1' }
+              schema: { $ref: '#/components/schemas/JobStatus' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
   /v1/quota:
@@ -559,6 +559,14 @@ components:
         artifacts:
           type: array
           items: { $ref: '#/components/schemas/ArtifactManifestEntry' }
+    JobStatus:
+      type: object
+      description: Shape of GET /v1/executions/:id and WebSocket /v1/stream frames. Queued/starting/running read as "running"; a non-zero exit reads as "failed" with error "execution exited with code N" and the result kept (Phase 17); timed-out/cancelled/expired jobs also read as "failed" with fixed messages, with the result kept when one exists (timeout) and absent otherwise (cancel).
+      required: [status]
+      properties:
+        status: { type: string, enum: [running, completed, failed] }
+        result: { $ref: '#/components/schemas/ExecutionResult' }
+        error: { type: string }
     AsyncAccepted:
       type: object
       required: [id, status]

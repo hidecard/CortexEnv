@@ -240,15 +240,18 @@ while time.time() < deadline:
         break
     time.sleep(1)
 print("job states:", states)
-# NOTE: JobState::Completed means "the execution ran to completion",
-# whatever the exit code (Failed is reserved for infrastructure
-# failures). A user-code failure (exit 1) therefore reports JobStatus
-# "completed" with result.exit_code == 1. The gate checks the RESULT
-# exit codes, not just the top-level status: 2x exit 0, 1x exit 1.
+# NOTE (Phase 17): a non-zero exit is now a Failed job — the error
+# names the exit code and the failed shape keeps the result, so the
+# exit codes are read from both "completed" and "failed" shapes.
+# Expected: 2x exit 0 (completed), 1x exit 1 (failed, the raise job).
+assert states[jobs[0]] == "completed", states
+assert states[jobs[1]] == "completed", states
+assert states[jobs[2]] == "failed", states
 exit_codes = {}
 for j, st in states.items():
-    if st == "completed":
-        exit_codes[j] = get(f"/v1/executions/{j}")["result"]["exit_code"]
+    if st in ("completed", "failed"):
+        exit_codes[j] = get(f"/v1/executions/{j}").get("result") or {}
+        exit_codes[j] = exit_codes[j].get("exit_code")
     else:
         exit_codes[j] = None
 print("exit codes:", exit_codes)

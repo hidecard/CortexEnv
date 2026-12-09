@@ -505,8 +505,15 @@ export function renderAnalysis(ctx: AppContext, container: HTMLElement): void {
     const status = state.jobStatus;
     if (!status || status.status !== "completed") {
       if (status?.status === "failed") {
-        consoleBody.innerHTML = "";
-        consoleBody.appendChild(el("p", { class: "error-text" }, status.error));
+        // Phase 17: a failed job may carry its result (non-zero exit,
+        // timeout) — render stdout/stderr from it so the traceback
+        // stays visible; without a result, show the error text.
+        if (status.result) {
+          renderConsole(status.result, consoleBody);
+        } else {
+          consoleBody.innerHTML = "";
+          consoleBody.appendChild(el("p", { class: "error-text" }, status.error));
+        }
       }
       return;
     }

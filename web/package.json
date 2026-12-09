@@ -16,7 +16,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -b --noEmit",
-    "test:e2e": "npm run build && playwright test --project=api && playwright test --project=chromium tests/e2e/login.spec.ts && playwright test --project=chromium tests/e2e/run.spec.ts && playwright test --project=chromium tests/e2e/history.spec.ts && playwright test --project=chromium tests/e2e/usage.spec.ts && playwright test --project=chromium tests/e2e/a11y.spec.ts",
+    "test:e2e": "npm run build && playwright test --project=api && playwright test --project=chromium tests/e2e/login.spec.ts && playwright test --project=chromium tests/e2e/run.spec.ts && playwright test --project=chromium tests/e2e/history.spec.ts && playwright test --project=chromium tests/e2e/usage.spec.ts && playwright test --project=chromium tests/e2e/a11y.spec.ts && playwright test --project=chromium tests/e2e/upload.spec.ts",
     "test:e2e:ui": "npm run build && playwright test --project=chromium",
     "test:e2e:api": "E2E_API_ONLY=1 playwright test --project=api"
   },

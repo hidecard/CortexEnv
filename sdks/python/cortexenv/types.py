@@ -385,7 +385,11 @@ class JobStatus:
     ``"completed"`` (with ``result``), or ``"failed"`` (with ``error``).
     The server maps timed_out / cancelled / expired jobs to
     ``failed`` with the messages "execution timed out",
-    "execution was cancelled", "execution expired".
+    "execution was cancelled", "execution expired". Since Phase 17 a
+    non-zero exit is also ``failed`` ("execution exited with code N")
+    and the failed shape keeps the ``result`` (exit code + stderr)
+    when one exists, so callers can read the traceback from the
+    single-job GET.
     """
 
     status: str
