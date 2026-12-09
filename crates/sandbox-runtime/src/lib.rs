@@ -105,10 +105,10 @@ impl Default for Runtime {
 impl Runtime {
     /// Create a runtime with a conservative Wasmtime engine.
     pub fn new() -> Result<Self, SandboxError> {
-        // Do not start a service in a production-oriented mode until the
-        // dedicated OS child supervisor is available. The execute-time gate
-        // remains as defense in depth for callers that already hold a Runtime.
-        SecurityMode::configured()?.ensure_in_process_execution_allowed()?;
+        // `restricted` may start so health/metrics serve, but execution
+        // requests are gated per request in `execute`. `hostile-code`
+        // still fails closed before the API service can start.
+        SecurityMode::configured()?.ensure_startup_allowed()?;
         // Validate Wasmtime configuration at service startup. Each execution
         // receives a distinct Engine so one job's timeout tick cannot interrupt
         // unrelated jobs sharing a global epoch counter.
@@ -128,16 +128,30 @@ impl Runtime {
         &self,
         request: ExecutionRequest,
     ) -> Result<ExecutionResult, SandboxError> {
+        self.execute_with_artifact_dir(request, None).await
+    }
+
+    /// Execute a request, collecting requested Python workspace artifacts
+    /// into `artifact_dir` (content-addressed by SHA-256). Other runtimes
+    /// ignore the directory and return an empty artifact manifest.
+    pub async fn execute_with_artifact_dir(
+        &self,
+        request: ExecutionRequest,
+        artifact_dir: Option<&std::path::Path>,
+    ) -> Result<ExecutionResult, SandboxError> {
         self.engine.validate(&request)?;
-        // The current adapters are not yet behind the dedicated OS child
-        // supervisor. Production-oriented modes therefore fail closed before
-        // any WASM, JavaScript, or Python code is started.
-        SecurityMode::configured()?.ensure_in_process_execution_allowed()?;
+        // In `restricted` mode only supervised Python may run; WASM and
+        // JavaScript are still in-process and are rejected. `hostile-code`
+        // rejects everything. The gate is per request so a deployment can
+        // serve health/metrics in `restricted` mode while execution stays
+        // fail-closed until the supervisor is available.
+        SecurityMode::configured()?
+            .ensure_execution_allowed(request.language, python::linux_supervisor_enabled())?;
         log_execution_start(&request);
         match request.language {
             Language::Wasm => self.execute_wasm(request).await,
             Language::JavaScript => javascript::execute(&request).await,
-            Language::Python => python::execute(&request).await,
+            Language::Python => python::execute_with_artifact_dir(&request, artifact_dir).await,
         }
     }
 
@@ -227,6 +241,7 @@ mod tests {
                     ..Default::default()
                 },
                 network: NetworkPolicy::Deny,
+                artifacts: Vec::new(),
             })
             .await
             .unwrap();

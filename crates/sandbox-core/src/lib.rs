@@ -38,6 +38,7 @@ impl SandboxEngine {
             timed_out: true,
             duration_ms: started.elapsed().as_millis(),
             completed_at: chrono::Utc::now(),
+            artifacts: Vec::new(),
         }
     }
     /// Return the limits that a future OS isolation layer must apply.
@@ -132,6 +133,7 @@ mod tests {
             code: "module".into(),
             limits: Default::default(),
             network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let plan = SandboxEngine::new().isolation_plan(&r.limits).unwrap();
         assert!(!plan.network_enabled);

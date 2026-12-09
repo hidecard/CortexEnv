@@ -59,6 +59,55 @@ pub struct ArtifactRequest {
     pub media_type: String,
 }
 
+impl ArtifactRequest {
+    /// Maximum artifact requests per execution.
+    pub const MAX_ARTIFACTS: usize = 16;
+    /// Maximum collected artifact size in bytes.
+    pub const MAX_ARTIFACT_BYTES: u64 = 10 * 1024 * 1024;
+
+    /// Validate the requested path and media type.
+    ///
+    /// Paths must be relative, stay inside the execution workspace, and
+    /// name a single file; media types must look like `type/subtype`.
+    pub fn validate(&self) -> Result<(), crate::SandboxError> {
+        if self.path.is_empty() || self.path.len() > 256 {
+            return Err(crate::SandboxError::InvalidRequest(
+                "artifact path must be non-empty and <= 256 characters".into(),
+            ));
+        }
+        if self.path.contains('\0') || self.path.contains('\\') {
+            return Err(crate::SandboxError::InvalidRequest(
+                "artifact path must not contain NUL or backslash".into(),
+            ));
+        }
+        let path = std::path::Path::new(&self.path);
+        if path.is_absolute() {
+            return Err(crate::SandboxError::InvalidRequest(
+                "artifact path must be relative".into(),
+            ));
+        }
+        for component in path.components() {
+            match component {
+                std::path::Component::Normal(_) => {}
+                _ => {
+                    return Err(crate::SandboxError::InvalidRequest(
+                        "artifact path must not contain `.`, `..`, or a root".into(),
+                    ));
+                }
+            }
+        }
+        if self.media_type.is_empty()
+            || self.media_type.len() > 128
+            || !self.media_type.contains('/')
+        {
+            return Err(crate::SandboxError::InvalidRequest(
+                "artifact media_type must look like `type/subtype`".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// An artifact returned by a completed execution.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ArtifactManifestEntry {
@@ -238,6 +287,7 @@ mod tests {
             code: "0061736d01000000".into(),
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let versioned = ExecutionRequestV1::from(legacy);
         assert_eq!(versioned.schema_version, EXECUTION_CONTRACT_V1);
@@ -253,6 +303,7 @@ mod tests {
             code: "print(1)".into(),
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         });
         request.schema_version = "v2".into();
         assert!(request.validate().is_err());

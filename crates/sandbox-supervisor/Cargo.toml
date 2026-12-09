@@ -1,0 +1,18 @@
+[package]
+name = "sandbox-supervisor"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Dedicated per-execution Linux child supervisor for CortexEnv"
+
+[[bin]]
+name = "cortexenv-supervisor"
+path = "src/main.rs"
+
+[dependencies]
+sandbox-common = { path = "../sandbox-common" }
+sandbox-core = { path = "../sandbox-core" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix = { version = "0.29", features = ["process", "signal", "sched", "user"] }
+libc = "0.2"

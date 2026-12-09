@@ -194,6 +194,7 @@ where
                         code,
                         limits: self.config.limits.clone(),
                         network: NetworkPolicy::Deny,
+                        artifacts: Vec::new(),
                     };
                     request.validate()?;
                     let result = self.tool.execute(request).await?;
@@ -307,6 +308,7 @@ mod tests {
             timed_out: false,
             duration_ms: 7,
             completed_at: Utc::now(),
+            artifacts: Vec::new(),
         }
     }
 

@@ -34,10 +34,49 @@ impl SecurityMode {
     }
 
     /// Reject in-process execution when the required supervisor is not active.
+    ///
+    /// `trusted` runs the current adapters as-is. `restricted` allows only
+    /// Python behind the native child supervisor; WASM and JavaScript still
+    /// run in-process and are rejected until they gain an out-of-process
+    /// helper binary with IPC. `hostile-code` always fails closed: the
+    /// complete isolation boundary (pivot_root minimal rootfs, adversarial
+    /// evidence, independent review) is not finished yet.
     pub fn ensure_in_process_execution_allowed(self) -> Result<(), SandboxError> {
         match self {
             Self::Trusted => Ok(()),
             Self::Restricted | Self::HostileCode => Err(SandboxError::Isolation),
+        }
+    }
+
+    /// Allow the service to start in this mode. `trusted` and `restricted`
+    /// start; execution requests are gated per request by
+    /// [`Self::ensure_execution_allowed`]. `hostile-code` never starts.
+    pub fn ensure_startup_allowed(self) -> Result<(), SandboxError> {
+        match self {
+            Self::Trusted | Self::Restricted => Ok(()),
+            Self::HostileCode => Err(SandboxError::Isolation),
+        }
+    }
+
+    /// Gate one execution request by language and supervisor availability.
+    ///
+    /// `supervisor_available` must report whether the native child
+    /// supervisor can actually be launched for Python. In `restricted`
+    /// mode a missing supervisor fails closed rather than running Python
+    /// unsupervised.
+    pub fn ensure_execution_allowed(
+        self,
+        language: sandbox_common::Language,
+        supervisor_available: bool,
+    ) -> Result<(), SandboxError> {
+        use sandbox_common::Language;
+        match self {
+            Self::Trusted => Ok(()),
+            Self::Restricted => match language {
+                Language::Python if supervisor_available => Ok(()),
+                _ => Err(SandboxError::Isolation),
+            },
+            Self::HostileCode => Err(SandboxError::Isolation),
         }
     }
 }
@@ -80,6 +119,28 @@ mod tests {
             .is_err());
         assert!(SecurityMode::HostileCode
             .ensure_in_process_execution_allowed()
+            .is_err());
+    }
+
+    #[test]
+    fn restricted_mode_starts_but_gates_execution_per_request() {
+        use sandbox_common::Language;
+        assert!(SecurityMode::Restricted.ensure_startup_allowed().is_ok());
+        assert!(SecurityMode::HostileCode.ensure_startup_allowed().is_err());
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::Python, true)
+            .is_ok());
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::Python, false)
+            .is_err());
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::Wasm, true)
+            .is_err());
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::JavaScript, true)
+            .is_err());
+        assert!(SecurityMode::HostileCode
+            .ensure_execution_allowed(Language::Python, true)
             .is_err());
     }
 }

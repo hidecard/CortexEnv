@@ -10,7 +10,12 @@ mod seccomp;
 mod supervisor;
 pub use cgroup::{detect_cgroup_v2, CgroupLimits, CgroupV2};
 pub use seccomp::SeccompProfile;
-pub use supervisor::{apply_child_isolation, prepare_mount_namespace, ChildIsolationConfig};
+pub use supervisor::{
+    apply_child_isolation, apply_resource_limits, enter_user_namespace, harden_child,
+    harden_child_detailed, prepare_mount_namespace, prepare_supervisor_mounts,
+    prepare_supervisor_mounts_detailed, resource_limit_values, unshare_runtime_namespaces,
+    ChildIsolationConfig, SupervisorMounts, SUPERVISOR_FILE_SIZE_LIMIT_BYTES,
+};
 
 use crate::ExecutionWorkspace;
 use sandbox_common::{ExecutionRequest, ResourceLimits, SandboxError};
@@ -267,6 +272,7 @@ mod tests {
             code: "0061736d01000000".into(),
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let config = ChildSupervisorConfig {
             cgroup_root: Some(PathBuf::from("/definitely/missing/cortexenv-cgroup")),
@@ -288,6 +294,7 @@ mod tests {
             code: "0061736d01000000".into(),
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let mut prepared = ChildSupervisor
             .prepare(
@@ -323,6 +330,7 @@ mod tests {
             code: "0061736d01000000".into(),
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let mut prepared = ChildSupervisor
             .prepare(
@@ -358,6 +366,7 @@ mod tests {
             code: "0061736d01000000".into(),
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let prepared = ChildSupervisor
             .prepare(

@@ -9,7 +9,7 @@
 
 **API contract:** the versioned v1 request/result types live in `sandbox-common::contract`; the frozen route description is [`docs/openapi-v1.yaml`](docs/openapi-v1.yaml), and compatibility/deprecation rules are in [`docs/api-compatibility.md`](docs/api-compatibility.md). The local adapter rejects runtime pins, custom entrypoints, workspace bindings, artifact requests, and remote targets rather than silently ignoring unsupported fields; v1-only fields also require an explicit `schema_version: "v1"`.
 
-**Isolation progress:** Linux now has a fail-closed pre-spawn admission coordinator in `sandbox-core`. It validates the request, creates a private per-execution workspace, prepares a cgroup v2 before source may be released to a child, and exposes attach/kill lifecycle operations plus a `ChildLaunchPermit` that cannot be issued before child attachment. The child-only hardening primitive now uses upstream `seccompiler` 0.5 to compile and install a baseline WASM denylist filter. This filter is not an allowlist or a complete sandbox, and no runtime-specific filter is wired into current launch paths. Python additionally has an opt-in bubblewrap path for user/mount/PID/network/IPC/UTS namespaces, read-only root/system binds, bounded private tmpfs locations, and capability dropping. Complete child-supervisor integration and UID/GID/filesystem/deployment guarantees remain uncertified.
+**Isolation progress:** Linux now has a fail-closed pre-spawn admission coordinator in `sandbox-core`. It validates the request, creates a private per-execution workspace, prepares a cgroup v2 before source may be released to a child, and exposes attach/kill lifecycle operations plus a `ChildLaunchPermit` that cannot be issued before child attachment. The dedicated child supervisor (`cortexenv-supervisor`, `crates/sandbox-supervisor`) forks a child into fresh user/mount/PID/network/UTS/IPC namespaces, the parent writes the child's id maps and attaches it to its cgroup before exec, and the grandchild (PID 1 in the new PID namespace) hardens itself with private tmpfs mounts, a minimal `/dev`, a masked `/proc`, a read-only `/usr`, the full rlimit set, `PR_SET_NO_NEW_PRIVS`, capability drop, and a runtime-specific seccomp allowlist built with upstream `seccompiler` 0.5 (every syscall not listed is denied with `EPERM`). The Python profile is the only one wired into a launch path. Complete filesystem policy (pivot_root to a minimal rootfs), WASM/JavaScript supervision, and deployment guarantees remain uncertified.
 
 The control-by-control implementation/evidence boundary is recorded in [`docs/security-evidence-matrix.md`](docs/security-evidence-matrix.md). Simulated cgroup file tests are intentionally not presented as proof of kernel-enforced hostile-code isolation.
 
@@ -19,9 +19,9 @@ The Linux child hardening primitive now maps the launching identity into a fresh
 
 **Recent WASM memory hardening:** Each Wasmtime store now enforces the request's `memory_bytes` limit on linear memory, permits only one instance and one linear memory, and traps when `memory.grow` exceeds the limit. This is a guest-memory bound, not a cap on total process, compiler, or host memory.
 
-**Recent process supervision progress:** On Linux targets with `waitid(WNOWAIT)` support, Python runs in its own process group; timeout and leader exit trigger cleanup before the leader is reaped. If a delegated cgroup root is configured, the Python adapter uses the prepared admission lifecycle: it reserves workspace/cgroup resources, stops the launcher, attaches it, obtains a source-release permit, and uses the admission cgroup for descendant cleanup. The optional bubblewrap path adds partial namespace/mount controls; complete UID/GID mapping, a full filesystem policy, and runtime seccomp remain supervisor work.
+**Recent process supervision progress:** On Linux targets with `waitid(WNOWAIT)` support, Python runs in its own process group; timeout and leader exit trigger cleanup before the leader is reaped. If a delegated cgroup root is configured, the Python adapter uses the prepared admission lifecycle: it reserves workspace/cgroup resources, stops the launcher, attaches it, obtains a source-release permit, and uses the admission cgroup for descendant cleanup. The native supervisor path attaches its child to the cgroup itself before exec; complete UID/GID mapping evidence for every deployment and a full filesystem policy remain supervisor work.
 
-**Recent Python namespace progress:** When explicitly enabled, `CORTEXENV_ENABLE_LINUX_SANDBOX=true` invokes bubblewrap with user, mount, PID, network, IPC, and UTS namespaces, a read-only sandbox root and system binds, private 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, and dropped child capabilities. A conditional benign integration test checks namespace identity, capability state, mount flags, tmpfs limits, workspace writes, and separation from a host loopback listener. It is Python-only and does not install seccomp or make production-isolation claims.
+**Recent Python supervisor progress:** When explicitly enabled, `CORTEXENV_ENABLE_LINUX_SANDBOX=true` runs Python behind the native `cortexenv-supervisor` helper with user, mount, PID, network, IPC, and UTS namespaces, a read-only `/usr`, private 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, rlimits, `no_new_privs`, dropped child capabilities, and the Python seccomp allowlist. Conditional tests check namespace identity, capability state, mount flags, tmpfs limits, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and separation from a host loopback listener. It is Python-only and does not make production-isolation claims.
 
 **Recent Linux resource-control progress:** `ResourceLimits.cpu_quota_millis` defaults to `1000` (one CPU core), accepts 100–64,000 milli-CPUs, and maps to cgroup v2 `cpu.max` with a 100 ms period. `CORTEXENV_CGROUP_ROOT` enables per-execution Python cgroups; missing controller files fail closed before Python source runs. The variable must point to a writable delegated cgroup v2 subtree with the required controllers enabled.
 
@@ -71,10 +71,11 @@ flowchart LR
 | --- | --- |
 | `sandbox-common` | Shared request/result/configuration types, errors, language and network policy enums, and bounded resource validation. |
 | `sandbox-core` | Execution validation, tracing hook, fail-closed isolation plan, cgroup v2 CPU/memory/swap/PID controls, and per-execution temporary workspaces with traversal-safe path resolution. |
-| `sandbox-runtime` | Runtime dispatch for Wasmtime with per-store memory/deadline limits, `deno_core` JavaScript, and Python child execution with Linux process-group supervision plus optional bubblewrap namespaces and cgroup v2 attachment. |
+| `sandbox-runtime` | Runtime dispatch for Wasmtime with per-store memory/deadline limits, `deno_core` JavaScript, and Python child execution with Linux process-group supervision plus the native supervisor (namespaces, seccomp allowlist) and cgroup v2 attachment. |
 | `sandbox-api` | Axum router and server with `GET /health`, synchronous `POST /v1/execute`, asynchronous `POST /v1/execute/async`, and `GET /v1/executions/:id`. |
 | `sandbox-agent` | Provider-neutral `ExecuteCode` and `ChatModel` traits, an OpenAI-compatible chat-completions client, and a bounded ReAct execution loop. |
 | `sandbox-cli` | Local command-line runner, distributed as the `cortexenv` executable. |
+| `sandbox-supervisor` | Dedicated per-execution Linux child supervisor (`cortexenv-supervisor` binary) for Python. |
 | `CortexEnv` root crate | Workspace marker and project metadata. |
 
 ## Language-model client
@@ -132,7 +133,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, and agent behavior. On Linux, a conditional benign bubblewrap smoke test checks namespace IDs, zero child capabilities, read-only root/system mounts, bounded private tmpfs, workspace writes, and host-loopback separation; it skips when bubblewrap or rootless namespaces are unavailable. Documentation tests run for all crates.
+The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, and agent behavior. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
 
 ## Docker usage
 
@@ -155,9 +156,9 @@ curl http://127.0.0.1:8080/health
 docker compose down
 ```
 
-#### Optional Python namespace mode
+#### Optional Python supervisor mode
 
-The runtime image includes bubblewrap. On a Linux host/container that allows unprivileged user namespaces, enable the Python-only path explicitly:
+The runtime image includes the `cortexenv-supervisor` helper next to the server binary. On a Linux host/container that allows unprivileged user namespaces, enable the Python-only path explicitly:
 
 ```bash
 CORTEXENV_ENABLE_LINUX_SANDBOX=true docker compose up --build

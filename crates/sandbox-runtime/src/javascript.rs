@@ -182,6 +182,7 @@ fn execute_sync(
         timed_out: did_time_out,
         duration_ms: started.elapsed().as_millis(),
         completed_at: chrono::Utc::now(),
+        artifacts: Vec::new(),
     })
 }
 
@@ -201,6 +202,7 @@ mod tests {
                 ..Default::default()
             },
             network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         }
     }
 
@@ -226,6 +228,24 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(bounded.stdout.len(), 32);
+    }
+
+    /// Diagnostic: two concurrent 1s JS busy loops (the shape of the API
+    /// quota test). Ignored: concurrent V8 isolates segfault (SIGSEGV) in
+    /// this VM — a pre-existing deno_core fault, reproduced at the runtime
+    /// level with no API worker involved. Needs investigation on a
+    /// disposable VM / newer deno_core; do not un-ignore without that.
+    #[tokio::test]
+    #[ignore = "concurrent V8 isolates segfault (SIGSEGV) in this VM; pre-existing deno_core fault"]
+    async fn concurrent_javascript_busy_loops() {
+        for _ in 0..3 {
+            let code = "const until = Date.now() + 1000; while (Date.now() < until) {}";
+            let req_a = request(code, 5_000);
+            let req_b = request(code, 5_000);
+            let (a, b) = tokio::join!(execute(&req_a), execute(&req_b));
+            assert_eq!(a.unwrap().exit_code, Some(0));
+            assert_eq!(b.unwrap().exit_code, Some(0));
+        }
     }
 
     #[tokio::test]

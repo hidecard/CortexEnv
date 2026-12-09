@@ -1,8 +1,8 @@
 //! Standalone CortexEnv HTTP server.
 use anyhow::Result;
-use sandbox_api::router;
+use sandbox_api::server;
 use sandbox_runtime::Runtime;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
@@ -11,12 +11,35 @@ async fn main() -> Result<()> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind(address).await?;
     tracing::info!(%address, "CortexEnv API server listening");
-    axum::serve(listener, router(Arc::new(Runtime::default())))
+    let (app, state) = server(Arc::new(Runtime::default()));
+    axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    // Graceful draining: stop accepting new jobs, let queued and in-flight
+    // jobs finish (up to the grace period), then exit.
+    let grace = std::env::var("CORTEXENV_SHUTDOWN_GRACE_SECS")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(30);
+    let drained = state.shutdown(Duration::from_secs(grace)).await;
+    tracing::info!(drained, "CortexEnv API server shut down");
     Ok(())
 }
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutdown signal received");
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("SIGTERM handler must install");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {},
+            _ = terminate.recv() => {},
+        }
+        tracing::info!("shutdown signal received");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        tracing::info!("shutdown signal received");
+    }
 }

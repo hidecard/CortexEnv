@@ -29,7 +29,7 @@ For local development with trusted code, set:
 export CORTEXENV_SECURITY_MODE=trusted
 ```
 
-This is the compatibility/development mode. It does not provide the complete child supervisor or seccomp boundary. Python can separately opt into partial bubblewrap namespaces with `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; this does not enable isolation for WASM or JavaScript and is not a hostile-code boundary.
+This is the compatibility/development mode. It does not provide the complete filesystem policy. Python can separately opt into the native child supervisor with `CORTEXENV_ENABLE_LINUX_SANDBOX=true`; this does not enable isolation for WASM or JavaScript and is not a hostile-code boundary.
 
 For a production-oriented configuration, use:
 
@@ -37,7 +37,7 @@ For a production-oriented configuration, use:
 export CORTEXENV_SECURITY_MODE=restricted
 ```
 
-At the current implementation stage this intentionally stops runtime startup with an isolation error. That is safer than silently running the in-process adapters as if they were production-isolated.
+At the current implementation stage this starts the service, but execution is gated per request: only Python behind the child supervisor may run, and only when `CORTEXENV_ENABLE_LINUX_SANDBOX=true` and the `cortexenv-supervisor` helper is available. WASM and JavaScript requests are rejected in this mode, and `hostile-code` still refuses to start.
 
 ## 3. Format and test the workspace
 
@@ -129,16 +129,16 @@ curl -sS http://127.0.0.1:8080/v1/execute \
   -d '{"language":"python","code":"print(\u0027hello from Python\u0027)","network":"deny"}'
 ```
 
-The `id` field is generated when omitted. `network: deny` is the accepted policy for the current Python and JavaScript adapters. Host-level network isolation is enforced for Python only when the opt-in bubblewrap network namespace is enabled; otherwise it is not enforced. JavaScript network isolation remains incomplete.
+The `id` field is generated when omitted. `network: deny` is the accepted policy for the current Python and JavaScript adapters. Host-level network isolation is enforced for Python only when the opt-in supervisor is enabled; otherwise it is not enforced. JavaScript network isolation remains incomplete.
 
-For a local Linux development run with the partial Python namespace mode, install bubblewrap through the operating system package manager and set the environment variable before starting the API:
+For a local Linux development run with the Python supervisor mode, build the supervisor helper first (`cargo build -p sandbox-supervisor`) and set the environment variable before starting the API:
 
 ```bash
 export CORTEXENV_ENABLE_LINUX_SANDBOX=true
 cargo run -p sandbox-api --bin cortexenv-server
 ```
 
-The mode uses user/mount/PID/network/IPC/UTS namespaces, read-only root/system mounts, 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, and dropped child capabilities. If bubblewrap is absent or the host/container refuses namespace setup, Python execution fails rather than falling back. The namespace `/workspace` is ephemeral; current API requests do not yet provide host-mounted input/output artifacts.
+The mode uses the native supervisor: user/mount/PID/network/IPC/UTS namespaces, 16 MiB `/tmp` and 64 MiB `/workspace` tmpfs mounts, a read-only `/usr`, rlimits, `no_new_privs`, dropped child capabilities, and the Python seccomp allowlist. If the supervisor binary is absent or the host/container refuses namespace setup, Python execution fails rather than falling back. The namespace `/workspace` is ephemeral; current API requests do not yet provide host-mounted input/output artifacts.
 
 ## 7. Submit and follow an asynchronous job
 
@@ -202,7 +202,7 @@ cargo run -p sandbox-api --bin cortexenv-server
 
 The subtree must expose the required controller files and allow creation of per-execution cgroups. Missing or unwritable controller files fail closed before Python source is released. This optional path applies resource controls and process cleanup; it is not a substitute for namespaces, mount isolation, or seccomp.
 
-The cgroup and bubblewrap settings are independent. If both are enabled, the launcher is attached to the cgroup before bubblewrap starts; cgroup cleanup can also reach descendants that leave their process group when `cgroup.kill` is available.
+The cgroup and supervisor settings are independent. If both are enabled, the supervisor attaches its child to the cgroup before exec; cgroup cleanup can also reach descendants that leave their process group when `cgroup.kill` is available.
 
 Check the environment without submitting user code:
 
@@ -240,7 +240,7 @@ bash scripts/docker-smoke-test.sh
 
 The image runs as a non-root user with dropped capabilities and `no-new-privileges`, but the application-level hostile-code boundary remains incomplete.
 
-For the partial Python-only bubblewrap path, run Compose with `CORTEXENV_ENABLE_LINUX_SANDBOX=true`. The host/container must allow unprivileged user namespaces; setup failure stops Python execution. The mode does not enable seccomp and is not production isolation.
+For the Python supervisor path, run Compose with `CORTEXENV_ENABLE_LINUX_SANDBOX=true`. The host/container must allow unprivileged user namespaces; setup failure stops Python execution. The mode enables the seccomp allowlist but is not production isolation.
 
 ## 12. Stop, clean up, and troubleshoot
 
@@ -273,5 +273,5 @@ Continue with these documents before integrating CortexEnv into another service:
 
 - If `cargo test --workspace` fails while compiling dependencies, rerun it after confirming the stable Rust toolchain is active with `rustc --version`.
 - If the API does not start, check that port `8080` is free or set `CORTEXENV_BIND` to another local address.
-- If Python namespace execution fails, verify that `bubblewrap` is installed and that the host permits unprivileged user namespaces. The runtime intentionally does not fall back to unrestricted execution.
-- If a restricted or production-oriented mode refuses to start, that is expected until the complete Linux child supervisor is wired into the runtime path.
+- If Python namespace execution fails, verify that the `cortexenv-supervisor` helper was built (`cargo build -p sandbox-supervisor`) and that the host permits unprivileged user namespaces. The runtime intentionally does not fall back to unrestricted execution.
+- If a restricted or production-oriented mode refuses an execution, that is expected: only Python behind the supervisor may run there, and `hostile-code` refuses to start at all.

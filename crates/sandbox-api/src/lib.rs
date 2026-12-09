@@ -1,6 +1,16 @@
 //! Axum API for synchronous and asynchronous sandbox execution.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
+
+/// Append-only audit log with a hash chain (Phase 6).
+pub mod audit;
+/// Principal model, roles, and credential sources (Phase 6).
+pub mod auth;
+/// Durable job records, artifacts, and data-directory lifecycle (Phase 5).
+pub mod durable;
+/// Secret redaction for server logs, audit details, and errors (Phase 6).
+pub mod redact;
+
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -9,27 +19,36 @@ use axum::{
     http::{header::HeaderName, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, post},
     Json, Router,
 };
 use dashmap::{mapref::entry::Entry, DashMap};
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use sandbox_common::{
-    contract::ExecutionRequestV1, ExecutionRequest, ExecutionResult, SandboxError,
+    contract::{ExecutionRequestV1, JobState},
+    ExecutionRequest, ExecutionResult, SandboxError,
 };
 use sandbox_runtime::Runtime;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
+    path::PathBuf,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
 };
+use tokio::sync::{mpsc, Notify, OwnedSemaphorePermit, Semaphore};
+
+use crate::audit::{kinds as audit_kinds, AuditLog};
+use crate::auth::{key_matches, load_principals_file, JwtClaims, Principal, Role};
+use crate::durable::{
+    backup_data_dir, restore_data_dir, JobRecord, JobStore, StoreError, DEFAULT_ARTIFACT_TTL_DAYS,
+    DEFAULT_JOB_RETENTION_DAYS, SCHEMA_VERSION,
+};
 use subtle::ConstantTimeEq;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tower_governor::{
     governor::GovernorConfigBuilder, key_extractor::GlobalKeyExtractor, GovernorLayer,
 };
@@ -45,6 +64,7 @@ const DEFAULT_MAX_CONCURRENT_EXECUTIONS: usize = 4;
 const MAX_CONCURRENT_EXECUTIONS: usize = 1024;
 const DEFAULT_MAX_EXECUTIONS_PER_PRINCIPAL: usize = 2;
 const MAX_EXECUTIONS_PER_PRINCIPAL: usize = 1024;
+const DEFAULT_MAX_EXECUTIONS_PER_ORG: usize = 10;
 const DEFAULT_PRINCIPAL_REQUESTS_PER_SECOND: u32 = 5;
 const DEFAULT_PRINCIPAL_REQUEST_BURST: u32 = 10;
 const MAX_PRINCIPAL_REQUEST_RATE: u32 = 10_000;
@@ -54,14 +74,32 @@ const PRINCIPAL_BUCKET_CLEANUP_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_PRINCIPAL_ID_BYTES: usize = 256;
 const DEFAULT_MAX_STORED_EXECUTIONS: usize = 1_000;
 const MAX_STORED_EXECUTIONS: usize = 100_000;
+const DEFAULT_JOB_QUEUE_CAPACITY: usize = 128;
 
 /// State shared by API handlers.
 #[derive(Clone)]
 pub struct AppState {
     /// Runtime dispatcher.
     pub runtime: Arc<Runtime>,
-    /// In-memory asynchronous execution store.
-    pub executions: Arc<ExecutionStore>,
+    /// Durable (or in-memory) job store. Replaces the old in-memory-only
+    /// `ExecutionStore`: jobs survive a restart when a data directory is
+    /// configured.
+    pub jobs: Arc<JobStore>,
+    /// Bounded job queue feeding the worker dispatcher.
+    job_tx: mpsc::Sender<Uuid>,
+    /// Jobs waiting in the queue (for metrics and backpressure).
+    queue_depth: Arc<AtomicUsize>,
+    /// Set when graceful shutdown begins; the submit handler rejects new
+    /// jobs while it is set.
+    queue_closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Abort handles of currently running jobs, for cancellation.
+    running: Arc<DashMap<Uuid, tokio::task::AbortHandle>>,
+    /// Per-principal execution permits held from submit until completion.
+    held_permits: Arc<DashMap<Uuid, PrincipalExecutionPermit>>,
+    /// Jobs currently executing (for graceful draining).
+    in_flight: Arc<AtomicUsize>,
+    /// Notified when the last in-flight job finishes.
+    drain_notify: Arc<Notify>,
     /// Optional API key. When set, execution routes require authentication.
     pub api_key: Option<Arc<String>>,
     /// Optional HS256 JWT verification secret.
@@ -74,27 +112,59 @@ pub struct AppState {
     principal_execution_quota: Arc<PrincipalExecutionQuota>,
     /// Bounds request rate for each authenticated principal.
     principal_request_rate_limiter: Arc<PrincipalRequestRateLimiter>,
+    /// Append-only audit log.
+    pub audit: Arc<AuditLog>,
+    /// Principals-file API-key entries (key, principal).
+    principals: Arc<Vec<(String, Principal)>>,
+    /// Principals already seen in this process (for first-login audit).
+    seen_principals: Arc<dashmap::DashSet<String>>,
 }
 
-#[derive(Clone)]
-struct PrincipalId(String);
+impl AppState {
+    /// Stop accepting new jobs and wait for in-flight jobs to finish, up
+    /// to `grace`. Returns true when the drain completed.
+    pub async fn shutdown(&self, grace: Duration) -> bool {
+        self.close_queue();
+        if self.in_flight.load(Ordering::Relaxed) == 0 {
+            return true;
+        }
+        tokio::select! {
+            _ = self.drain_notify.notified() => self.in_flight.load(Ordering::Relaxed) == 0,
+            _ = tokio::time::sleep(grace) => self.in_flight.load(Ordering::Relaxed) == 0,
+        }
+    }
+
+    /// Close the job queue to new submissions.
+    pub fn close_queue(&self) {
+        self.queue_closed.store(true, Ordering::Relaxed);
+    }
+}
 
 struct PrincipalExecutionQuota {
     limit: usize,
+    org_limit: usize,
     active: Mutex<HashMap<String, Arc<Semaphore>>>,
+    org_active: Mutex<HashMap<String, Arc<Semaphore>>>,
 }
 
 impl PrincipalExecutionQuota {
     fn new(limit: usize) -> Self {
+        Self::with_org_limit(limit, DEFAULT_MAX_EXECUTIONS_PER_ORG)
+    }
+
+    fn with_org_limit(limit: usize, org_limit: usize) -> Self {
         Self {
             limit: limit.clamp(1, MAX_EXECUTIONS_PER_PRINCIPAL),
+            org_limit: org_limit.clamp(1, MAX_EXECUTIONS_PER_PRINCIPAL),
             active: Mutex::new(HashMap::new()),
+            org_active: Mutex::new(HashMap::new()),
         }
     }
 
     fn acquire(
         self: &Arc<Self>,
         principal: &str,
+        org: Option<&str>,
     ) -> Result<PrincipalExecutionPermit, (StatusCode, String)> {
         let mut active = self
             .active
@@ -110,11 +180,36 @@ impl PrincipalExecutionQuota {
                 "per-principal execution quota is full".into(),
             )
         })?;
+        let (org_name, org_semaphore, org_permit) = match org {
+            Some(org) => {
+                let mut org_active = self
+                    .org_active
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let org_semaphore = org_active
+                    .entry(org.to_owned())
+                    .or_insert_with(|| Arc::new(Semaphore::new(self.org_limit)))
+                    .clone();
+                match org_semaphore.clone().try_acquire_owned() {
+                    Ok(org_permit) => (Some(org.to_owned()), Some(org_semaphore), Some(org_permit)),
+                    Err(_) => {
+                        return Err((
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "per-organization execution quota is full".into(),
+                        ));
+                    }
+                }
+            }
+            None => (None, None, None),
+        };
         Ok(PrincipalExecutionPermit {
             quota: Arc::clone(self),
             principal: principal.to_owned(),
             semaphore,
             permit: Some(permit),
+            org: org_name,
+            org_semaphore,
+            org_permit,
         })
     }
 }
@@ -124,11 +219,15 @@ struct PrincipalExecutionPermit {
     principal: String,
     semaphore: Arc<Semaphore>,
     permit: Option<OwnedSemaphorePermit>,
+    org: Option<String>,
+    org_semaphore: Option<Arc<Semaphore>>,
+    org_permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Drop for PrincipalExecutionPermit {
     fn drop(&mut self) {
         drop(self.permit.take());
+        drop(self.org_permit.take());
         let mut active = self
             .quota
             .active
@@ -138,6 +237,19 @@ impl Drop for PrincipalExecutionPermit {
             Arc::ptr_eq(current, &self.semaphore) && current.available_permits() == self.quota.limit
         }) {
             active.remove(&self.principal);
+        }
+        if let (Some(org), Some(org_semaphore)) = (&self.org, &self.org_semaphore) {
+            let mut org_active = self
+                .quota
+                .org_active
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if org_active.get(org).is_some_and(|current| {
+                Arc::ptr_eq(current, org_semaphore)
+                    && current.available_permits() == self.quota.org_limit
+            }) {
+                org_active.remove(org);
+            }
         }
     }
 }
@@ -239,82 +351,45 @@ impl PrincipalRequestRateLimiter {
     }
 }
 
-/// In-memory async job store that bounds retained completed results.
-pub struct ExecutionStore {
-    jobs: DashMap<Uuid, StoredJob>,
-    completed_order: Mutex<VecDeque<Uuid>>,
-    max_completed: usize,
+/// Convert a durable job record to the public job status shape.
+///
+/// The single-job GET keeps the legacy `Running`/`Completed`/`Failed`
+/// shape for compatibility: queued/starting jobs read as `Running`,
+/// cancelled and timed-out jobs read as `Failed` with a clear message.
+/// The full lifecycle state is available from the record itself (list and
+/// cancel endpoints return it).
+pub fn job_status(record: &JobRecord) -> JobStatus {
+    match record.state {
+        JobState::Queued | JobState::Starting | JobState::Running => JobStatus::Running,
+        JobState::Completed => match &record.result {
+            Some(result) => JobStatus::Completed {
+                result: result.clone(),
+            },
+            None => JobStatus::Failed {
+                error: "completed job has no result".into(),
+            },
+        },
+        JobState::Failed => JobStatus::Failed {
+            error: record
+                .error
+                .clone()
+                .unwrap_or_else(|| "execution failed".into()),
+        },
+        JobState::TimedOut => JobStatus::Failed {
+            error: "execution timed out".into(),
+        },
+        JobState::Cancelled => JobStatus::Failed {
+            error: "execution was cancelled".into(),
+        },
+        JobState::Expired => JobStatus::Failed {
+            error: "execution expired".into(),
+        },
+    }
 }
 
-struct StoredJob {
-    status: JobStatus,
-    owner: Option<String>,
-}
-
-impl ExecutionStore {
-    /// Create a job store retaining between one and 100,000 completed jobs.
-    pub fn new(max_completed: usize) -> Self {
-        Self {
-            jobs: DashMap::new(),
-            completed_order: Mutex::new(VecDeque::new()),
-            max_completed: max_completed.clamp(1, MAX_STORED_EXECUTIONS),
-        }
-    }
-
-    fn insert_running(&self, id: Uuid, owner: Option<String>) -> bool {
-        match self.jobs.entry(id) {
-            Entry::Occupied(_) => false,
-            Entry::Vacant(entry) => {
-                entry.insert(StoredJob {
-                    status: JobStatus::Running,
-                    owner,
-                });
-                true
-            }
-        }
-    }
-
-    fn finish(&self, id: Uuid, status: JobStatus) {
-        if let Some(mut job) = self.jobs.get_mut(&id) {
-            job.status = status;
-        } else {
-            return;
-        }
-        let mut completed_order = self
-            .completed_order
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        completed_order.push_back(id);
-        while completed_order.len() > self.max_completed {
-            if let Some(expired_id) = completed_order.pop_front() {
-                let is_completed = self.jobs.get(&expired_id).is_some_and(|entry| {
-                    matches!(
-                        &entry.value().status,
-                        JobStatus::Completed { .. } | JobStatus::Failed { .. }
-                    )
-                });
-                if is_completed {
-                    self.jobs.remove(&expired_id);
-                }
-            }
-        }
-    }
-
-    /// Return a snapshot of a stored job status, if it has not been evicted.
-    pub fn get(&self, id: &Uuid) -> Option<JobStatus> {
-        self.get_for(id, None)
-    }
-
-    fn get_for(&self, id: &Uuid, owner: Option<&str>) -> Option<JobStatus> {
-        self.jobs.get(id).and_then(|entry| {
-            let job = entry.value();
-            if owner.is_some_and(|owner| job.owner.as_deref() != Some(owner)) {
-                None
-            } else {
-                Some(job.status.clone())
-            }
-        })
-    }
+/// Whether a job record is in a terminal state (for streaming).
+pub fn job_is_terminal(record: &JobRecord) -> bool {
+    record.is_terminal()
 }
 
 /// Prometheus-compatible API counters and execution timing totals.
@@ -325,8 +400,22 @@ pub struct ApiMetrics {
     executions_completed_total: AtomicU64,
     executions_failed_total: AtomicU64,
     executions_timed_out_total: AtomicU64,
+    executions_cancelled_total: AtomicU64,
+    executions_retried_total: AtomicU64,
+    executions_isolation_failed_total: AtomicU64,
+    queue_rejected_total: AtomicU64,
+    queue_wait_ms_sum: AtomicU64,
+    queue_wait_ms_count: AtomicU64,
     execution_duration_ms_sum: AtomicU64,
     execution_duration_ms_count: AtomicU64,
+    /// Last observed job-queue depth (gauge, updated by the dispatcher).
+    queue_depth: AtomicU64,
+    /// Last observed worker heartbeat age in seconds (gauge).
+    worker_heartbeat_age_seconds: AtomicU64,
+    /// Last observed stored-job count (gauge).
+    jobs_stored: AtomicU64,
+    /// Last observed in-flight execution count (gauge).
+    jobs_in_flight: AtomicU64,
 }
 
 impl ApiMetrics {
@@ -355,10 +444,36 @@ impl ApiMetrics {
     fn record_failure(&self) {
         self.executions_failed_total.fetch_add(1, Ordering::Relaxed);
     }
+    fn record_cancelled(&self) {
+        self.executions_cancelled_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_retried(&self) {
+        self.executions_retried_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_isolation_failure(&self) {
+        self.executions_isolation_failed_total
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_queue_rejected(&self) {
+        self.queue_rejected_total.fetch_add(1, Ordering::Relaxed);
+    }
+    fn record_queue_wait_ms(&self, wait_ms: u64) {
+        self.queue_wait_ms_sum.fetch_add(wait_ms, Ordering::Relaxed);
+        self.queue_wait_ms_count.fetch_add(1, Ordering::Relaxed);
+    }
+    fn set_gauges(&self, queue_depth: u64, heartbeat_age_secs: u64, jobs: u64, in_flight: u64) {
+        self.queue_depth.store(queue_depth, Ordering::Relaxed);
+        self.worker_heartbeat_age_seconds
+            .store(heartbeat_age_secs, Ordering::Relaxed);
+        self.jobs_stored.store(jobs, Ordering::Relaxed);
+        self.jobs_in_flight.store(in_flight, Ordering::Relaxed);
+    }
     fn render(&self) -> String {
         format!(
-            "# HELP cortexenv_api_requests_total Total API requests.\n# TYPE cortexenv_api_requests_total counter\ncortexenv_api_requests_total {}\n# HELP cortexenv_executions_started_total Total executions started.\n# TYPE cortexenv_executions_started_total counter\ncortexenv_executions_started_total {}\n# HELP cortexenv_executions_completed_total Total executions completed.\n# TYPE cortexenv_executions_completed_total counter\ncortexenv_executions_completed_total {}\n# HELP cortexenv_executions_failed_total Total executions that failed.\n# TYPE cortexenv_executions_failed_total counter\ncortexenv_executions_failed_total {}\n# HELP cortexenv_executions_timed_out_total Total executions that timed out.\n# TYPE cortexenv_executions_timed_out_total counter\ncortexenv_executions_timed_out_total {}\n# HELP cortexenv_execution_duration_ms_sum Sum of execution durations in milliseconds.\n# TYPE cortexenv_execution_duration_ms_sum counter\ncortexenv_execution_duration_ms_sum {}\n# HELP cortexenv_execution_duration_ms_count Number of completed execution duration observations.\n# TYPE cortexenv_execution_duration_ms_count counter\ncortexenv_execution_duration_ms_count {}\n",
-            self.requests_total.load(Ordering::Relaxed), self.executions_started_total.load(Ordering::Relaxed), self.executions_completed_total.load(Ordering::Relaxed), self.executions_failed_total.load(Ordering::Relaxed), self.executions_timed_out_total.load(Ordering::Relaxed), self.execution_duration_ms_sum.load(Ordering::Relaxed), self.execution_duration_ms_count.load(Ordering::Relaxed)
+            "# HELP cortexenv_api_requests_total Total API requests.\n# TYPE cortexenv_api_requests_total counter\ncortexenv_api_requests_total {}\n# HELP cortexenv_executions_started_total Total executions started.\n# TYPE cortexenv_executions_started_total counter\ncortexenv_executions_started_total {}\n# HELP cortexenv_executions_completed_total Total executions completed.\n# TYPE cortexenv_executions_completed_total counter\ncortexenv_executions_completed_total {}\n# HELP cortexenv_executions_failed_total Total executions that failed.\n# TYPE cortexenv_executions_failed_total counter\ncortexenv_executions_failed_total {}\n# HELP cortexenv_executions_timed_out_total Total executions that timed out.\n# TYPE cortexenv_executions_timed_out_total counter\ncortexenv_executions_timed_out_total {}\n# HELP cortexenv_executions_cancelled_total Total executions cancelled.\n# TYPE cortexenv_executions_cancelled_total counter\ncortexenv_executions_cancelled_total {}\n# HELP cortexenv_executions_retried_total Total transient-failure retries.\n# TYPE cortexenv_executions_retried_total counter\ncortexenv_executions_retried_total {}\n# HELP cortexenv_executions_isolation_failed_total Total executions that failed at isolation setup.\n# TYPE cortexenv_executions_isolation_failed_total counter\ncortexenv_executions_isolation_failed_total {}\n# HELP cortexenv_queue_rejected_total Total submissions rejected because the job queue was full.\n# TYPE cortexenv_queue_rejected_total counter\ncortexenv_queue_rejected_total {}\n# HELP cortexenv_queue_wait_ms_sum Sum of queue wait times in milliseconds.\n# TYPE cortexenv_queue_wait_ms_sum counter\ncortexenv_queue_wait_ms_sum {}\n# HELP cortexenv_queue_wait_ms_count Number of queue wait observations.\n# TYPE cortexenv_queue_wait_ms_count counter\ncortexenv_queue_wait_ms_count {}\n# HELP cortexenv_execution_duration_ms_sum Sum of execution durations in milliseconds.\n# TYPE cortexenv_execution_duration_ms_sum counter\ncortexenv_execution_duration_ms_sum {}\n# HELP cortexenv_execution_duration_ms_count Number of completed execution duration observations.\n# TYPE cortexenv_execution_duration_ms_count counter\ncortexenv_execution_duration_ms_count {}\n# HELP cortexenv_queue_depth Jobs waiting in the queue.\n# TYPE cortexenv_queue_depth gauge\ncortexenv_queue_depth {}\n# HELP cortexenv_worker_heartbeat_age_seconds Age of the freshest worker heartbeat.\n# TYPE cortexenv_worker_heartbeat_age_seconds gauge\ncortexenv_worker_heartbeat_age_seconds {}\n# HELP cortexenv_jobs_stored Jobs currently stored.\n# TYPE cortexenv_jobs_stored gauge\ncortexenv_jobs_stored {}\n# HELP cortexenv_jobs_in_flight Jobs currently executing.\n# TYPE cortexenv_jobs_in_flight gauge\ncortexenv_jobs_in_flight {}\n",
+            self.requests_total.load(Ordering::Relaxed), self.executions_started_total.load(Ordering::Relaxed), self.executions_completed_total.load(Ordering::Relaxed), self.executions_failed_total.load(Ordering::Relaxed), self.executions_timed_out_total.load(Ordering::Relaxed), self.executions_cancelled_total.load(Ordering::Relaxed), self.executions_retried_total.load(Ordering::Relaxed), self.executions_isolation_failed_total.load(Ordering::Relaxed), self.queue_rejected_total.load(Ordering::Relaxed), self.queue_wait_ms_sum.load(Ordering::Relaxed), self.queue_wait_ms_count.load(Ordering::Relaxed), self.execution_duration_ms_sum.load(Ordering::Relaxed), self.execution_duration_ms_count.load(Ordering::Relaxed), self.queue_depth.load(Ordering::Relaxed), self.worker_heartbeat_age_seconds.load(Ordering::Relaxed), self.jobs_stored.load(Ordering::Relaxed), self.jobs_in_flight.load(Ordering::Relaxed)
         )
     }
 }
@@ -381,7 +496,12 @@ pub enum JobStatus {
 }
 /// Build the API router.
 pub fn router(runtime: Arc<Runtime>) -> Router {
-    router_with_auth_config(
+    server(runtime).0
+}
+
+/// Build the API router and return the shared state (for graceful shutdown).
+pub fn server(runtime: Arc<Runtime>) -> (Router, Arc<AppState>) {
+    router_with_auth_config_and_state(
         runtime,
         std::env::var("CORTEXENV_API_KEY").ok(),
         std::env::var("CORTEXENV_JWT_SECRET").ok(),
@@ -399,12 +519,97 @@ pub fn router_with_api_key(runtime: Arc<Runtime>, api_key: Option<String>) -> Ro
     )
 }
 
+/// Build the API router with a durable data directory.
+///
+/// Jobs, results, and artifacts are persisted under `data_dir`
+/// (`CORTEXENV_DATA_DIR` when using [`router`]). Returns the router and
+/// the shared state so the server can drain in-flight jobs on shutdown.
+pub fn server_with_data_dir(
+    runtime: Arc<Runtime>,
+    api_key: Option<String>,
+    jwt_secret: Option<String>,
+    max_concurrent_executions: usize,
+    data_dir: &std::path::Path,
+) -> (Router, Arc<AppState>) {
+    router_with_options(
+        runtime,
+        api_key,
+        jwt_secret,
+        max_concurrent_executions,
+        configured_max_executions_per_principal(),
+        configured_principal_request_rate(),
+        Some(data_dir.to_path_buf()),
+        configured_job_queue_capacity(),
+    )
+}
+
+/// Build the API router with an explicit job-queue capacity (for tests and
+/// operators that need a small queue). The store is in-memory.
+pub fn router_with_queue_capacity(
+    runtime: Arc<Runtime>,
+    api_key: Option<String>,
+    jwt_secret: Option<String>,
+    max_concurrent_executions: usize,
+    queue_capacity: usize,
+) -> Router {
+    router_with_options(
+        runtime,
+        api_key,
+        jwt_secret,
+        max_concurrent_executions,
+        configured_max_executions_per_principal(),
+        configured_principal_request_rate(),
+        None,
+        queue_capacity,
+    )
+    .0
+}
+
+fn configured_data_dir() -> Option<PathBuf> {
+    std::env::var("CORTEXENV_DATA_DIR")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn configured_job_queue_capacity() -> usize {
+    std::env::var("CORTEXENV_JOB_QUEUE_CAPACITY")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=10_000).contains(value))
+        .unwrap_or(DEFAULT_JOB_QUEUE_CAPACITY)
+}
+
+fn configured_retention_days() -> u64 {
+    std::env::var("CORTEXENV_JOB_RETENTION_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (1..=3650).contains(value))
+        .unwrap_or(DEFAULT_JOB_RETENTION_DAYS)
+}
+
+fn configured_artifact_ttl_days() -> u64 {
+    std::env::var("CORTEXENV_ARTIFACT_TTL_DAYS")
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|value| (1..=3650).contains(value))
+        .unwrap_or(DEFAULT_ARTIFACT_TTL_DAYS)
+}
+
 fn configured_max_concurrent_executions() -> usize {
     std::env::var("CORTEXENV_MAX_CONCURRENT_EXECUTIONS")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
         .filter(|value| (1..=MAX_CONCURRENT_EXECUTIONS).contains(value))
         .unwrap_or(DEFAULT_MAX_CONCURRENT_EXECUTIONS)
+}
+
+fn configured_max_executions_per_org() -> usize {
+    std::env::var("CORTEXENV_MAX_EXECUTIONS_PER_ORG")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|value| (1..=MAX_EXECUTIONS_PER_PRINCIPAL).contains(value))
+        .unwrap_or(DEFAULT_MAX_EXECUTIONS_PER_ORG)
 }
 
 fn configured_max_executions_per_principal() -> usize {
@@ -458,13 +663,25 @@ pub fn router_with_auth_config(
     jwt_secret: Option<String>,
     max_concurrent_executions: usize,
 ) -> Router {
-    router_with_auth_and_quota(
+    router_with_auth_config_and_state(runtime, api_key, jwt_secret, max_concurrent_executions).0
+}
+
+/// Like [`router_with_auth_config`] but also returns the shared state.
+pub fn router_with_auth_config_and_state(
+    runtime: Arc<Runtime>,
+    api_key: Option<String>,
+    jwt_secret: Option<String>,
+    max_concurrent_executions: usize,
+) -> (Router, Arc<AppState>) {
+    router_with_options(
         runtime,
         api_key,
         jwt_secret,
         max_concurrent_executions,
         configured_max_executions_per_principal(),
         configured_principal_request_rate(),
+        configured_data_dir(),
+        configured_job_queue_capacity(),
     )
 }
 
@@ -476,6 +693,30 @@ fn router_with_auth_and_quota(
     max_executions_per_principal: usize,
     principal_request_rate: PrincipalRequestRateConfig,
 ) -> Router {
+    router_with_options(
+        runtime,
+        api_key,
+        jwt_secret,
+        max_concurrent_executions,
+        max_executions_per_principal,
+        principal_request_rate,
+        configured_data_dir(),
+        configured_job_queue_capacity(),
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn router_with_options(
+    runtime: Arc<Runtime>,
+    api_key: Option<String>,
+    jwt_secret: Option<String>,
+    max_concurrent_executions: usize,
+    max_executions_per_principal: usize,
+    principal_request_rate: PrincipalRequestRateConfig,
+    data_dir: Option<PathBuf>,
+    queue_capacity: usize,
+) -> (Router, Arc<AppState>) {
     let api_key = api_key.filter(|secret| !secret.trim().is_empty());
     let jwt_secret = jwt_secret.filter(|secret| !secret.trim().is_empty());
     let max_stored_executions = std::env::var("CORTEXENV_MAX_STORED_EXECUTIONS")
@@ -491,17 +732,51 @@ fn router_with_auth_and_quota(
             "CORTEXENV_JWT_SECRET must contain at least 32 bytes; JWT authentication will reject all tokens"
         );
     }
+    let jobs = match &data_dir {
+        Some(dir) => match JobStore::open(dir, max_stored_executions) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                tracing::error!(%error, data_dir = %dir.display(), "durable job store failed to open; failing closed");
+                panic!("durable job store failed to open: {error}");
+            }
+        },
+        None => Arc::new(JobStore::new_memory(max_stored_executions)),
+    };
+    let audit = match &data_dir {
+        Some(dir) => Arc::new(AuditLog::open(dir)),
+        None => Arc::new(AuditLog::new_memory()),
+    };
+    let principals: Arc<Vec<(String, Principal)>> =
+        match std::env::var("CORTEXENV_PRINCIPALS_FILE").ok() {
+            Some(path) => match load_principals_file(std::path::Path::new(&path)) {
+                Ok(entries) => Arc::new(entries),
+                Err(error) => {
+                    tracing::error!(%error, "principals file failed to load; failing closed");
+                    panic!("principals file failed to load: {error}");
+                }
+            },
+            None => Arc::new(Vec::new()),
+        };
+    let (job_tx, job_rx) = mpsc::channel::<Uuid>(queue_capacity.clamp(1, 10_000));
     let state = AppState {
         runtime,
-        executions: Arc::new(ExecutionStore::new(max_stored_executions)),
+        jobs: Arc::clone(&jobs),
+        job_tx,
+        queue_depth: Arc::new(AtomicUsize::new(0)),
+        queue_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        running: Arc::new(DashMap::new()),
+        held_permits: Arc::new(DashMap::new()),
+        in_flight: Arc::new(AtomicUsize::new(0)),
+        drain_notify: Arc::new(Notify::new()),
         api_key: api_key.map(Arc::new),
         jwt_secret: jwt_secret.map(Arc::new),
         metrics: Arc::new(ApiMetrics::default()),
         execution_slots: Arc::new(Semaphore::new(
             max_concurrent_executions.clamp(1, MAX_CONCURRENT_EXECUTIONS),
         )),
-        principal_execution_quota: Arc::new(PrincipalExecutionQuota::new(
+        principal_execution_quota: Arc::new(PrincipalExecutionQuota::with_org_limit(
             max_executions_per_principal,
+            configured_max_executions_per_org(),
         )),
         principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
             principal_request_rate,
@@ -509,19 +784,52 @@ fn router_with_auth_and_quota(
             PRINCIPAL_BUCKET_IDLE_TTL,
             PRINCIPAL_BUCKET_CLEANUP_INTERVAL,
         )),
+        audit: Arc::clone(&audit),
+        principals,
+        seen_principals: Arc::new(dashmap::DashSet::new()),
     };
+    let state = Arc::new(state);
+    audit.append(
+        "system",
+        None,
+        audit_kinds::SERVER_START,
+        None,
+        None,
+        Some(format!(
+            "data_dir={} api_key={} jwt={} principals_file_entries={} max_concurrent={}",
+            data_dir
+                .as_ref()
+                .map(|dir| dir.display().to_string())
+                .unwrap_or_else(|| "-".into()),
+            state.api_key.is_some(),
+            state.jwt_secret.is_some(),
+            state.principals.len(),
+            max_concurrent_executions,
+        )),
+    );
+    spawn_job_dispatcher(Arc::clone(&state), job_rx);
+    if data_dir.is_some() {
+        spawn_retention_sweeper(Arc::clone(&state));
+        requeue_queued_jobs(&state);
+    }
     let rate_limit = GovernorConfigBuilder::default()
         .per_second(10)
         .burst_size(20)
         .key_extractor(GlobalKeyExtractor)
         .finish()
         .expect("valid rate-limit configuration");
-    Router::new()
+    let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/execute", post(execute))
         .route("/v1/execute/async", post(execute_async))
+        .route("/v1/executions", get(list_executions))
         .route("/v1/executions/:id", get(get_execution))
+        .route("/v1/executions/:id", delete(delete_execution))
+        .route("/v1/executions/:id/cancel", post(cancel_execution))
+        .route("/v1/executions/:id/artifacts", post(upload_artifact))
+        .route("/v1/artifacts/:sha256", get(download_artifact))
+        .route("/v1/audit", get(list_audit))
         .route("/v1/stream", get(stream))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BYTES))
         .layer(PropagateRequestIdLayer::new(REQUEST_ID_HEADER.clone()))
@@ -532,8 +840,298 @@ fn router_with_auth_and_quota(
         .layer(GovernorLayer {
             config: Arc::new(rate_limit),
         })
-        .layer(middleware::from_fn_with_state(state.clone(), authenticate))
-        .with_state(state)
+        .layer(middleware::from_fn_with_state(
+            (*state).clone(),
+            authenticate,
+        ))
+        .with_state((*state).clone());
+    (app, state)
+}
+
+/// Re-enqueue jobs that were left `Queued` by a previous process (orphan
+/// recovery left them queued; the queue channel itself is not durable).
+fn requeue_queued_jobs(state: &Arc<AppState>) {
+    let (queued, _) = state.jobs.list(None, 100_000, None);
+    for record in queued {
+        if record.state == JobState::Queued {
+            state.queue_depth.fetch_add(1, Ordering::Relaxed);
+            if state.job_tx.try_send(record.id).is_err() {
+                state.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                tracing::warn!(job_id = %record.id, "queued job could not be re-enqueued after restart");
+            }
+        }
+    }
+}
+
+/// Spawn the job dispatcher: dequeues job ids, spawns one worker task per
+/// job (bounded by the execution-slot semaphore inside `run_job`), and
+/// records a worker heartbeat every five seconds.
+fn spawn_job_dispatcher(state: Arc<AppState>, mut rx: mpsc::Receiver<Uuid>) {
+    tokio::spawn(async move {
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(5));
+        loop {
+            tokio::select! {
+                Some(id) = rx.recv() => {
+                    state.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                    let worker_state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        run_job(worker_state, id).await;
+                    });
+                }
+                _ = heartbeat.tick() => {
+                    state.jobs.record_heartbeat("dispatcher");
+                    state.metrics.set_gauges(
+                        state.queue_depth.load(Ordering::Relaxed) as u64,
+                        state.jobs.heartbeat_age_secs().unwrap_or(0),
+                        state.jobs.len() as u64,
+                        state.in_flight.load(Ordering::Relaxed) as u64,
+                    );
+                }
+                else => break,
+            }
+        }
+    });
+}
+
+/// Spawn the hourly retention sweeper (durable stores only).
+fn spawn_retention_sweeper(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let (jobs, artifacts) = state
+                .jobs
+                .sweep(configured_retention_days(), configured_artifact_ttl_days());
+            if jobs > 0 || artifacts > 0 {
+                tracing::info!(jobs, artifacts, "retention sweep deleted stale records");
+            }
+        }
+    });
+}
+
+/// RAII guard: counts one in-flight job and notifies the drain waiter when
+/// the last one finishes.
+struct InFlightGuard {
+    state: Arc<AppState>,
+}
+
+impl InFlightGuard {
+    fn new(state: &Arc<AppState>) -> Self {
+        state.in_flight.fetch_add(1, Ordering::Relaxed);
+        Self {
+            state: Arc::clone(state),
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if self.state.in_flight.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.state.drain_notify.notify_waiters();
+        }
+    }
+}
+
+/// Execute one queued job: state transitions, artifact staging, transient
+/// retry (isolation/internal errors only, up to `max_attempts`), and
+/// cancellation via the inner task's abort handle.
+async fn run_job(state: Arc<AppState>, id: Uuid) {
+    let _guard = InFlightGuard::new(&state);
+    // The principal permit is held from submit until the job finishes.
+    let _principal_permit = state.held_permits.remove(&id).map(|(_, permit)| permit);
+    // Bound concurrent runs; tasks park here when every slot is busy.
+    let _slot = match state.execution_slots.clone().acquire_owned().await {
+        Ok(permit) => permit,
+        Err(_) => return, // semaphore closed during shutdown
+    };
+    let Some(record) = state.jobs.get(&id) else {
+        return;
+    };
+    if record.state != JobState::Queued {
+        return;
+    }
+    if record.cancel_requested {
+        let _ = state.jobs.transition(
+            &id,
+            JobState::Cancelled,
+            None,
+            Some("execution was cancelled".into()),
+        );
+        state.metrics.record_cancelled();
+        return;
+    }
+    if state
+        .jobs
+        .transition(&id, JobState::Starting, None, None)
+        .is_err()
+    {
+        return;
+    }
+    if state
+        .jobs
+        .transition(&id, JobState::Running, None, None)
+        .is_err()
+    {
+        return;
+    }
+    state.metrics.record_started();
+    if let Some(wait_ms) = state.jobs.get(&id).and_then(|r| r.queue_wait_ms) {
+        state.metrics.record_queue_wait_ms(wait_ms);
+    }
+    let request = record.request.clone();
+    let owner = record.owner.clone();
+    let staging = std::env::temp_dir().join(format!("cortexenv-staging-{id}"));
+    let staging_cleanup = staging.clone();
+    let runtime = Arc::clone(&state.runtime);
+    let inner = tokio::spawn(async move {
+        runtime
+            .execute_with_artifact_dir(request, Some(&staging))
+            .await
+    });
+    state.running.insert(id, inner.abort_handle());
+    let outcome = inner.await;
+    state.running.remove(&id);
+    match outcome {
+        Ok(Ok(exec_result)) => {
+            for entry in &exec_result.artifacts {
+                if let Ok(bytes) = std::fs::read(staging_cleanup.join(&entry.sha256)) {
+                    let _ = state.jobs.store_artifact(
+                        &bytes,
+                        &entry.media_type,
+                        owner.clone(),
+                        Some(id),
+                        configured_artifact_ttl_days(),
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&staging_cleanup);
+            state.metrics.record_result(&exec_result);
+            let cancelled = state
+                .jobs
+                .get(&id)
+                .is_some_and(|record| record.cancel_requested);
+            if cancelled {
+                let _ = state.jobs.transition(
+                    &id,
+                    JobState::Cancelled,
+                    None,
+                    Some("execution was cancelled".into()),
+                );
+                state.metrics.record_cancelled();
+                state.audit.append(
+                    &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
+                    None,
+                    audit_kinds::EXECUTION_CANCELLED,
+                    Some(id),
+                    None,
+                    None,
+                );
+            } else if exec_result.timed_out {
+                let _ = state
+                    .jobs
+                    .transition(&id, JobState::TimedOut, Some(exec_result), None);
+                state.audit.append(
+                    &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
+                    None,
+                    audit_kinds::EXECUTION_FAILED,
+                    Some(id),
+                    None,
+                    Some("execution timed out".into()),
+                );
+            } else {
+                let _ = state
+                    .jobs
+                    .transition(&id, JobState::Completed, Some(exec_result), None);
+                state.audit.append(
+                    &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
+                    None,
+                    audit_kinds::EXECUTION_COMPLETED,
+                    Some(id),
+                    None,
+                    None,
+                );
+            }
+        }
+        Ok(Err(error)) => {
+            let _ = std::fs::remove_dir_all(&staging_cleanup);
+            let transient = matches!(error, SandboxError::Isolation | SandboxError::Internal);
+            if transient {
+                state.metrics.record_isolation_failure();
+            }
+            let Some(record) = state.jobs.get(&id) else {
+                return;
+            };
+            if transient && record.attempts < record.max_attempts {
+                // Safe retry: only infrastructure failures are retried, never
+                // user-code failures. The job returns to the queue after a
+                // short backoff.
+                state.metrics.record_retried();
+                if state
+                    .jobs
+                    .transition(&id, JobState::Queued, None, None)
+                    .is_ok()
+                {
+                    let backoff = Duration::from_millis(100 * record.attempts.max(1) as u64);
+                    let retry_state = Arc::clone(&state);
+                    tokio::spawn(async move {
+                        tokio::time::sleep(backoff).await;
+                        retry_state.queue_depth.fetch_add(1, Ordering::Relaxed);
+                        if retry_state.job_tx.send(id).await.is_err() {
+                            retry_state.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    });
+                }
+            } else {
+                state.metrics.record_failure();
+                let _ = state.jobs.transition(
+                    &id,
+                    JobState::Failed,
+                    None,
+                    Some(client_safe_error(&error).1),
+                );
+                state.audit.append(
+                    &record.owner.clone().unwrap_or_else(|| "anonymous".into()),
+                    None,
+                    audit_kinds::EXECUTION_FAILED,
+                    Some(id),
+                    None,
+                    None,
+                );
+            }
+        }
+        Err(join_error) if join_error.is_cancelled() => {
+            let _ = std::fs::remove_dir_all(&staging_cleanup);
+            let _ = state.jobs.transition(
+                &id,
+                JobState::Cancelled,
+                None,
+                Some("execution was cancelled".into()),
+            );
+            state.metrics.record_cancelled();
+            state.audit.append(
+                &state
+                    .jobs
+                    .get(&id)
+                    .and_then(|record| record.owner.clone())
+                    .unwrap_or_else(|| "anonymous".into()),
+                None,
+                audit_kinds::EXECUTION_CANCELLED,
+                Some(id),
+                None,
+                None,
+            );
+        }
+        Err(join_error) => {
+            let _ = std::fs::remove_dir_all(&staging_cleanup);
+            state.metrics.record_failure();
+            let _ = state.jobs.transition(
+                &id,
+                JobState::Failed,
+                None,
+                Some(format!("worker task failed: {join_error}")),
+            );
+        }
+    }
 }
 
 async fn authenticate(
@@ -542,8 +1140,11 @@ async fn authenticate(
     next: Next,
 ) -> Response {
     state.metrics.record_request();
-    let exempt = matches!(request.uri().path(), "/health" | "/metrics");
-    let auth_configured = state.api_key.is_some() || state.jwt_secret.is_some();
+    // Only /health is public. /metrics requires Operator+ when auth is
+    // configured (enforced in the handler); without auth it stays public.
+    let exempt = matches!(request.uri().path(), "/health");
+    let auth_configured =
+        state.api_key.is_some() || state.jwt_secret.is_some() || !state.principals.is_empty();
     let principal = if exempt || !auth_configured {
         None
     } else {
@@ -556,29 +1157,58 @@ async fn authenticate(
             .headers()
             .get("x-api-key")
             .and_then(|value| value.to_str().ok());
-        let matches_key = |candidate: Option<&str>, expected: &str| {
-            candidate
-                .map(|value| expected.as_bytes().ct_eq(value.as_bytes()).into())
-                .unwrap_or(false)
-        };
-        let api_key_matches = state.api_key.as_ref().is_some_and(|expected| {
-            matches_key(bearer, expected.as_str()) || matches_key(header_key, expected.as_str())
-        });
-        if api_key_matches {
-            Some(PrincipalId("api-key".into()))
-        } else {
-            bearer
-                .and_then(|token| {
-                    state
-                        .jwt_secret
-                        .as_ref()
-                        .and_then(|secret| jwt_subject(token, secret))
-                })
-                .map(|subject| PrincipalId(format!("jwt:{subject}")))
+        // Principals-file keys first (service accounts), then the static
+        // API key (administrator), then JWT.
+        let mut found: Option<Principal> = None;
+        for candidate in [bearer, header_key].into_iter().flatten() {
+            if let Some((_, principal)) = state
+                .principals
+                .iter()
+                .find(|(key, _)| key_matches(candidate, key))
+            {
+                found = Some(principal.clone());
+                break;
+            }
         }
+        let found = match found {
+            Some(principal) => Some(principal),
+            None => {
+                let api_key_matches = state.api_key.as_ref().is_some_and(|expected| {
+                    [bearer, header_key]
+                        .into_iter()
+                        .flatten()
+                        .any(|candidate| key_matches(candidate, expected.as_str()))
+                });
+                if api_key_matches {
+                    Some(Principal::new(
+                        "api-key".into(),
+                        None,
+                        vec![Role::Administrator],
+                    ))
+                } else {
+                    bearer
+                        .and_then(|token| {
+                            state
+                                .jwt_secret
+                                .as_ref()
+                                .and_then(|secret| jwt_principal(token, secret))
+                        })
+                        .and_then(|result| result.ok())
+                }
+            }
+        };
+        found
     };
 
     if auth_configured && !exempt && principal.is_none() {
+        state.audit.append(
+            "anonymous",
+            None,
+            audit_kinds::AUTH_LOGIN_FAILED,
+            None,
+            None,
+            Some(format!("{} {}", request.method(), request.uri().path())),
+        );
         return (
             StatusCode::UNAUTHORIZED,
             [("www-authenticate", "Bearer")],
@@ -589,7 +1219,17 @@ async fn authenticate(
 
     if !exempt {
         if let Some(principal) = principal.as_ref() {
-            if let Err(retry_after) = state.principal_request_rate_limiter.check(&principal.0) {
+            if state.seen_principals.insert(principal.id.clone()) {
+                state.audit.append(
+                    &principal.id,
+                    principal.org.as_deref(),
+                    audit_kinds::AUTH_LOGIN_SUCCESS,
+                    None,
+                    None,
+                    None,
+                );
+            }
+            if let Err(retry_after) = state.principal_request_rate_limiter.check(&principal.id) {
                 return (
                     StatusCode::TOO_MANY_REQUESTS,
                     [("retry-after", retry_after.to_string())],
@@ -604,43 +1244,54 @@ async fn authenticate(
     next.run(request).await
 }
 
-#[derive(Debug, Deserialize)]
-struct JwtClaims {
-    sub: String,
-    exp: u64,
-}
-
-fn jwt_subject(token: &str, secret: &str) -> Option<String> {
+/// Decode and validate a JWT into a principal. Fails closed on an unknown
+/// role, an empty subject, or an over-long subject.
+fn jwt_principal(token: &str, secret: &str) -> Option<Result<Principal, String>> {
     if token.len() > 8 * 1024 || secret.as_bytes().len() < 32 {
         return None;
     }
     let validation = Validation::new(Algorithm::HS256);
-    decode::<JwtClaims>(
+    let data = decode::<JwtClaims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),
         &validation,
     )
-    .ok()
-    .and_then(|data| {
-        (!data.claims.sub.trim().is_empty()
-            && data.claims.sub.len() <= MAX_PRINCIPAL_ID_BYTES
-            && data.claims.exp > 0)
-            .then_some(data.claims.sub)
-    })
+    .ok()?;
+    if data.claims.sub.trim().is_empty()
+        || data.claims.sub.len() > MAX_PRINCIPAL_ID_BYTES
+        || data.claims.exp == 0
+    {
+        return None;
+    }
+    Some(data.claims.to_principal())
 }
 
 async fn health() -> &'static str {
     "ok"
 }
-async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
+
+async fn metrics(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Response {
+    let auth_configured =
+        state.api_key.is_some() || state.jwt_secret.is_some() || !state.principals.is_empty();
+    if auth_configured
+        && !principal
+            .as_ref()
+            .is_some_and(|p| p.has_role(Role::Operator))
+    {
+        return (StatusCode::FORBIDDEN, "metrics require the operator role").into_response();
+    }
     (
         [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
         state.metrics.render(),
     )
+        .into_response()
 }
 async fn execute(
     State(state): State<AppState>,
-    Extension(principal): Extension<Option<PrincipalId>>,
+    Extension(principal): Extension<Option<Principal>>,
     Json(payload): Json<Value>,
 ) -> Result<Json<ExecutionResult>, (StatusCode, String)> {
     let request = parse_execution_request(payload)?;
@@ -649,12 +1300,53 @@ async fn execute(
     state.metrics.record_started();
     let started = Instant::now();
     let request_id = request.id;
-    let result = state.runtime.execute(request).await.map_err(|error| {
-        tracing::warn!(request_id = %request_id, error = %error, "sandbox execution failed");
-        client_safe_error(&error)
-    });
+    // Artifact collection for synchronous executions needs a durable store
+    // to keep the bytes; without one the artifact requests are skipped and
+    // the manifest stays empty.
+    let staging = if !request.artifacts.is_empty() && state.jobs.dir().is_some() {
+        Some(std::env::temp_dir().join(format!("cortexenv-sync-staging-{request_id}")))
+    } else {
+        None
+    };
+    let result = state
+        .runtime
+        .execute_with_artifact_dir(request, staging.as_deref())
+        .await
+        .map_err(|error| {
+            tracing::warn!(request_id = %request_id, error = %crate::redact::redact_secrets(&error.to_string()), "sandbox execution failed");
+            client_safe_error(&error)
+        });
+    if let Ok(result) = &result {
+        if let Some(staging) = staging {
+            for entry in &result.artifacts {
+                if let Ok(bytes) = std::fs::read(staging.join(&entry.sha256)) {
+                    let _ = state.jobs.store_artifact(
+                        &bytes,
+                        &entry.media_type,
+                        principal.as_ref().map(|p| p.id.clone()),
+                        None,
+                        configured_artifact_ttl_days(),
+                    );
+                }
+            }
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
     match &result {
-        Ok(result) => state.metrics.record_result(result),
+        Ok(result) => {
+            state.metrics.record_result(result);
+            state.audit.append(
+                &audit_actor(principal.as_ref()),
+                principal.as_ref().and_then(|p| p.org.as_deref()),
+                audit_kinds::EXECUTION_COMPLETED,
+                Some(request_id),
+                None,
+                Some(format!(
+                    "exit_code={:?} duration_ms={}",
+                    result.exit_code, result.duration_ms
+                )),
+            );
+        }
         Err(_) => {
             state.metrics.record_failure();
             state
@@ -665,60 +1357,107 @@ async fn execute(
                 .metrics
                 .execution_duration_ms_count
                 .fetch_add(1, Ordering::Relaxed);
+            state.audit.append(
+                &audit_actor(principal.as_ref()),
+                principal.as_ref().and_then(|p| p.org.as_deref()),
+                audit_kinds::EXECUTION_FAILED,
+                Some(request_id),
+                None,
+                None,
+            );
         }
     }
     result.map(Json)
 }
 async fn execute_async(
     State(state): State<AppState>,
-    Extension(principal): Extension<Option<PrincipalId>>,
+    Extension(principal): Extension<Option<Principal>>,
+    headers: axum::http::HeaderMap,
     Json(payload): Json<Value>,
 ) -> Result<(StatusCode, Json<Uuid>), (StatusCode, String)> {
     let request = parse_execution_request(payload)?;
     request
         .validate()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
-    let principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
-    let permit = acquire_execution_slot(&state)?;
-    let id = request.id;
-    let owner = principal.as_ref().map(|principal| principal.0.clone());
-    if !state.executions.insert_running(id, owner.clone()) {
-        return if state.executions.get_for(&id, owner.as_deref()).is_some() {
-            Err((StatusCode::CONFLICT, "execution ID already exists".into()))
-        } else {
-            Err((StatusCode::NOT_FOUND, "execution not found".into()))
-        };
+    if state.queue_closed.load(Ordering::Relaxed) {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server is shutting down".into(),
+        ));
     }
-    state.metrics.record_started();
-    let runtime = state.runtime.clone();
-    let executions = state.executions.clone();
-    let metrics = state.metrics.clone();
-    tokio::spawn(async move {
-        let _principal_permit = principal_permit;
-        let _permit = permit;
-        let started = Instant::now();
-        let status = match runtime.execute(request).await {
-            Ok(result) => {
-                metrics.record_result(&result);
-                JobStatus::Completed { result }
+    let owner = principal.as_ref().map(|principal| principal.id.clone());
+    let idempotency_key = headers
+        .get("idempotency-key")
+        .and_then(|value| value.to_str().ok())
+        .filter(|key| !key.trim().is_empty())
+        .map(str::to_string);
+    if let Some(key) = &idempotency_key {
+        if let Some((job_id, same)) = state.jobs.idempotency_lookup(key, &request) {
+            if same {
+                return Ok((StatusCode::ACCEPTED, Json(job_id)));
             }
-            Err(error) => {
-                metrics.record_failure();
-                tracing::warn!(request_id = %id, error = %error, "async sandbox execution failed");
-                metrics
-                    .execution_duration_ms_sum
-                    .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
-                metrics
-                    .execution_duration_ms_count
-                    .fetch_add(1, Ordering::Relaxed);
-                JobStatus::Failed {
-                    error: client_safe_error(&error).1,
-                }
-            }
-        };
-        executions.finish(id, status);
-    });
-    Ok((StatusCode::ACCEPTED, Json(id)))
+            return Err((
+                StatusCode::CONFLICT,
+                "idempotency key already used with a different request".into(),
+            ));
+        }
+    }
+    let principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
+    let id = request.id;
+    let record = JobRecord::new_queued(id, owner.clone(), request.clone(), idempotency_key.clone());
+    match state.jobs.insert_queued(record) {
+        Ok(true) => {}
+        Ok(false) => {
+            return if state.jobs.get_for_owner(&id, owner.as_deref()).is_some() {
+                Err((StatusCode::CONFLICT, "execution ID already exists".into()))
+            } else {
+                Err((StatusCode::NOT_FOUND, "execution not found".into()))
+            };
+        }
+        Err(error) => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("job store error: {error}"),
+            ));
+        }
+    }
+    if let Some(key) = &idempotency_key {
+        let _ = state.jobs.idempotency_record(key, id, &request);
+    }
+    // The principal permit is held until the worker finishes the job.
+    if let Some(permit) = principal_permit {
+        state.held_permits.insert(id, permit);
+    }
+    // Bounded queue: a full queue fails fast with 503 instead of growing
+    // without bound.
+    state.queue_depth.fetch_add(1, Ordering::Relaxed);
+    match state.job_tx.try_send(id) {
+        Ok(()) => {
+            state.audit.append(
+                &audit_actor(principal.as_ref()),
+                principal.as_ref().and_then(|p| p.org.as_deref()),
+                audit_kinds::EXECUTION_SUBMITTED,
+                Some(id),
+                None,
+                Some(format!("language={}", request.language)),
+            );
+            Ok((StatusCode::ACCEPTED, Json(id)))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+            state.queue_depth.fetch_sub(1, Ordering::Relaxed);
+            state.held_permits.remove(&id);
+            state.metrics.record_queue_rejected();
+            Err((StatusCode::SERVICE_UNAVAILABLE, "job queue is full".into()))
+        }
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+            state.queue_depth.fetch_sub(1, Ordering::Relaxed);
+            state.held_permits.remove(&id);
+            Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "job queue is unavailable".into(),
+            ))
+        }
+    }
 }
 
 fn parse_execution_request(payload: Value) -> Result<ExecutionRequest, (StatusCode, String)> {
@@ -739,14 +1478,13 @@ fn parse_execution_request(payload: Value) -> Result<ExecutionRequest, (StatusCo
                 error => (StatusCode::BAD_REQUEST, format!("invalid request: {error}")),
             })
     } else {
-        const VERSIONED_ONLY_FIELDS: [&str; 8] = [
+        const VERSIONED_ONLY_FIELDS: [&str; 7] = [
             "runtime",
             "runtime_version",
             "mode",
             "entrypoint",
             "workspace",
             "resources",
-            "artifacts",
             "target",
         ];
         if let Some(field) = VERSIONED_ONLY_FIELDS
@@ -816,26 +1554,333 @@ fn acquire_execution_slot(state: &AppState) -> Result<OwnedSemaphorePermit, (Sta
 
 fn acquire_principal_execution_slot(
     state: &AppState,
-    principal: Option<&PrincipalId>,
+    principal: Option<&Principal>,
 ) -> Result<Option<PrincipalExecutionPermit>, (StatusCode, String)> {
     principal
-        .map(|principal| state.principal_execution_quota.acquire(&principal.0))
+        .map(|principal| {
+            state
+                .principal_execution_quota
+                .acquire(&principal.id, principal.org.as_deref())
+        })
         .transpose()
 }
 
 async fn get_execution(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-    Extension(principal): Extension<Option<PrincipalId>>,
+    Extension(principal): Extension<Option<Principal>>,
 ) -> Result<Json<JobStatus>, StatusCode> {
-    state
-        .executions
-        .get_for(
-            &id,
-            principal.as_ref().map(|principal| principal.0.as_str()),
-        )
-        .map(Json)
+    job_visible_to(&state, &id, principal.as_ref())
+        .map(|record| Json(job_status(&record)))
         .ok_or(StatusCode::NOT_FOUND)
+}
+
+/// Paginated execution history (newest first, owner-scoped).
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    limit: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ListResponse {
+    jobs: Vec<JobRecord>,
+    next_cursor: Option<String>,
+}
+
+async fn list_executions(
+    State(state): State<AppState>,
+    Query(query): Query<ListQuery>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Json<ListResponse> {
+    // Operators (and above) list every job; other principals list only
+    // their own.
+    let owner = match principal.as_ref() {
+        Some(p) if p.has_role(Role::Operator) => None,
+        Some(p) => Some(p.id.as_str()),
+        None => None,
+    };
+    let (jobs, next_cursor) =
+        state
+            .jobs
+            .list(owner, query.limit.unwrap_or(20), query.cursor.as_deref());
+    Json(ListResponse { jobs, next_cursor })
+}
+
+async fn cancel_execution(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<JobRecord>, (StatusCode, String)> {
+    let Some(record) = job_visible_to(&state, &id, principal.as_ref()) else {
+        return Err((StatusCode::NOT_FOUND, "execution not found".into()));
+    };
+    match record.state {
+        JobState::Queued | JobState::Starting => {
+            state.jobs.request_cancel(&id).map_err(store_error)?;
+            match state.jobs.transition(
+                &id,
+                JobState::Cancelled,
+                None,
+                Some("execution was cancelled".into()),
+            ) {
+                Ok(record) => {
+                    state.held_permits.remove(&id);
+                    state.metrics.record_cancelled();
+                    state.audit.append(
+                        &audit_actor(principal.as_ref()),
+                        principal.as_ref().and_then(|p| p.org.as_deref()),
+                        audit_kinds::EXECUTION_CANCELLED,
+                        Some(id),
+                        None,
+                        None,
+                    );
+                    Ok(Json(record))
+                }
+                Err(error) => Err(store_error(error)),
+            }
+        }
+        JobState::Running => {
+            state.jobs.request_cancel(&id).map_err(store_error)?;
+            if let Some(handle) = state.running.get(&id) {
+                handle.abort();
+            }
+            // The worker finalizes the record to Cancelled when the aborted
+            // task unwinds; return the current record.
+            Ok(Json(state.jobs.get(&id).ok_or((
+                StatusCode::NOT_FOUND,
+                "execution not found".into(),
+            ))?))
+        }
+        _ => Err((
+            StatusCode::CONFLICT,
+            format!(
+                "cannot cancel a {} job",
+                format!("{:?}", record.state).to_lowercase()
+            ),
+        )),
+    }
+}
+
+async fn delete_execution(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    // Deleting someone else's job requires the Administrator role.
+    let visible = job_visible_to(&state, &id, principal.as_ref());
+    let Some(record) = visible else {
+        return Err((StatusCode::NOT_FOUND, "execution not found".into()));
+    };
+    let is_owner = record.owner.as_deref() == principal.as_ref().map(|p| p.id.as_str());
+    let is_admin = principal
+        .as_ref()
+        .is_some_and(|p| p.has_role(Role::Administrator));
+    if !is_owner && !is_admin {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "cannot delete another principal's job".into(),
+        ));
+    }
+    match state.jobs.delete(&id) {
+        Ok(()) => {
+            state.audit.append(
+                &audit_actor(principal.as_ref()),
+                principal.as_ref().and_then(|p| p.org.as_deref()),
+                audit_kinds::EXECUTION_DELETED,
+                Some(id),
+                None,
+                None,
+            );
+            Ok(StatusCode::NO_CONTENT)
+        }
+        Err(StoreError::IllegalTransition { .. }) => Err((
+            StatusCode::CONFLICT,
+            "only terminal jobs can be deleted".into(),
+        )),
+        Err(error) => Err(store_error(error)),
+    }
+}
+
+fn store_error(error: StoreError) -> (StatusCode, String) {
+    match error {
+        StoreError::NotFound => (StatusCode::NOT_FOUND, "execution not found".into()),
+        StoreError::AlreadyExists => (StatusCode::CONFLICT, "execution ID already exists".into()),
+        StoreError::IllegalTransition { from, to } => (
+            StatusCode::CONFLICT,
+            format!("illegal job transition {from:?} -> {to:?}"),
+        ),
+        StoreError::Io(message) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("job store error: {message}"),
+        ),
+    }
+}
+
+/// Load a job record visible to the principal: operators (and above) see
+/// every job; other principals see only their own.
+fn job_visible_to(state: &AppState, id: &Uuid, principal: Option<&Principal>) -> Option<JobRecord> {
+    match principal {
+        Some(p) if p.has_role(Role::Operator) => state.jobs.get(id),
+        Some(p) => state.jobs.get_for_owner(id, Some(&p.id)),
+        None => state.jobs.get_for_owner(id, None),
+    }
+}
+
+/// Actor id for audit events.
+fn audit_actor(principal: Option<&Principal>) -> String {
+    principal
+        .map(|p| p.id.clone())
+        .unwrap_or_else(|| "anonymous".into())
+}
+
+/// Paginated audit log (Administrator only).
+#[derive(Debug, Deserialize)]
+struct AuditQuery {
+    limit: Option<usize>,
+    cursor: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditListResponse {
+    events: Vec<crate::audit::AuditEvent>,
+    next_cursor: Option<u64>,
+}
+
+async fn list_audit(
+    State(state): State<AppState>,
+    Query(query): Query<AuditQuery>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<AuditListResponse>, StatusCode> {
+    if !principal
+        .as_ref()
+        .is_some_and(|p| p.has_role(Role::Administrator))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let (events, next_cursor) = state.audit.read(query.limit.unwrap_or(20), query.cursor);
+    Ok(Json(AuditListResponse {
+        events,
+        next_cursor,
+    }))
+}
+
+/// Upload an artifact for a job (raw bytes; `X-Artifact-Name` is the
+/// workspace-relative path, `Content-Type` the media type).
+async fn upload_artifact(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<
+    (
+        StatusCode,
+        Json<sandbox_common::contract::ArtifactManifestEntry>,
+    ),
+    (StatusCode, String),
+> {
+    // Artifact uploads require the Developer role and a job the principal
+    // owns (or Operator+ for any job).
+    if principal
+        .as_ref()
+        .is_some_and(|p| !p.has_role(Role::Developer))
+    {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "artifact uploads require the developer role".into(),
+        ));
+    }
+    let Some(job) = job_visible_to(&state, &id, principal.as_ref()) else {
+        return Err((StatusCode::NOT_FOUND, "execution not found".into()));
+    };
+    let name = headers
+        .get("x-artifact-name")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("artifact.bin")
+        .to_string();
+    let media_type = headers
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let request = sandbox_common::contract::ArtifactRequest {
+        path: name,
+        media_type: media_type.clone(),
+    };
+    request
+        .validate()
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    let meta = state
+        .jobs
+        .store_artifact(
+            &body,
+            &media_type,
+            job.owner.clone(),
+            Some(id),
+            configured_artifact_ttl_days(),
+        )
+        .map_err(store_error)?;
+    state.audit.append(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::ARTIFACT_UPLOADED,
+        Some(id),
+        Some(&meta.sha256),
+        Some(format!("{} bytes, {}", meta.size_bytes, meta.media_type)),
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(sandbox_common::contract::ArtifactManifestEntry {
+            path: request.path,
+            media_type,
+            size_bytes: meta.size_bytes,
+            sha256: meta.sha256,
+        }),
+    ))
+}
+
+/// Download an artifact by SHA-256 (owner-checked).
+async fn download_artifact(
+    State(state): State<AppState>,
+    Path(sha256): Path<String>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<
+    (
+        StatusCode,
+        [(axum::http::HeaderName, String); 2],
+        axum::body::Bytes,
+    ),
+    StatusCode,
+> {
+    // Operators (and above) may download any artifact; others only their own.
+    let owner = match principal.as_ref() {
+        Some(p) if p.has_role(Role::Operator) => None,
+        Some(p) => Some(p.id.as_str()),
+        None => None,
+    };
+    let Some((meta, bytes)) = state.jobs.get_artifact(&sha256, owner) else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    state.audit.append(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::ARTIFACT_DOWNLOADED,
+        meta.job_id,
+        Some(&meta.sha256),
+        None,
+    );
+    Ok((
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, meta.media_type.clone()),
+            (
+                axum::http::header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", meta.sha256),
+            ),
+        ],
+        axum::body::Bytes::from(bytes),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -847,14 +1892,10 @@ async fn stream(
     ws: WebSocketUpgrade,
     Query(query): Query<StreamQuery>,
     State(state): State<AppState>,
-    Extension(principal): Extension<Option<PrincipalId>>,
+    Extension(principal): Extension<Option<Principal>>,
 ) -> impl axum::response::IntoResponse {
-    let owner = principal.map(|principal| principal.0);
-    if state
-        .executions
-        .get_for(&query.id, owner.as_deref())
-        .is_none()
-    {
+    let owner = principal.as_ref().map(|p| p.id.clone());
+    if job_visible_to(&state, &query.id, principal.as_ref()).is_none() {
         return StatusCode::NOT_FOUND.into_response();
     }
     ws.on_upgrade(move |socket| stream_execution(socket, state, query.id, owner))
@@ -862,7 +1903,7 @@ async fn stream(
 
 async fn stream_execution(mut socket: WebSocket, state: AppState, id: Uuid, owner: Option<String>) {
     loop {
-        let Some(status) = state.executions.get_for(&id, owner.as_deref()) else {
+        let Some(record) = state.jobs.get_for_owner(&id, owner.as_deref()) else {
             let _ = socket
                 .send(Message::Text(
                     r#"{"status":"not_found"}"#.to_string().into(),
@@ -871,11 +1912,8 @@ async fn stream_execution(mut socket: WebSocket, state: AppState, id: Uuid, owne
             let _ = socket.close().await;
             return;
         };
-
-        let terminal = matches!(
-            &status,
-            JobStatus::Completed { .. } | JobStatus::Failed { .. }
-        );
+        let status = job_status(&record);
+        let terminal = record.is_terminal();
         let payload = match serde_json::to_string(&status) {
             Ok(payload) => payload,
             Err(_) => return,
@@ -1002,10 +2040,6 @@ mod tests {
             ("runtime_version", serde_json::json!("python3.12")),
             ("entrypoint", serde_json::json!("main.py")),
             ("workspace", serde_json::json!({ "id": "workspace-1" })),
-            (
-                "artifacts",
-                serde_json::json!([{ "path": "report.html", "media_type": "text/html" }]),
-            ),
         ];
 
         for (field, value) in unsupported_fields {
@@ -1053,7 +2087,6 @@ mod tests {
                 "resources",
                 serde_json::to_value(sandbox_common::ResourceLimits::default()).unwrap(),
             ),
-            ("artifacts", serde_json::json!([])),
             ("target", serde_json::json!("local")),
         ];
 
@@ -1103,9 +2136,17 @@ mod tests {
 
     #[tokio::test]
     async fn exhausted_execution_slots_fail_closed() {
+        let (_job_tx, _job_rx) = mpsc::channel::<Uuid>(8);
         let state = AppState {
             runtime: Arc::new(Runtime::default()),
-            executions: Arc::new(ExecutionStore::new(1)),
+            jobs: Arc::new(JobStore::new_memory(1)),
+            job_tx: _job_tx,
+            queue_depth: Arc::new(AtomicUsize::new(0)),
+            queue_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            running: Arc::new(DashMap::new()),
+            held_permits: Arc::new(DashMap::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
             api_key: None,
             jwt_secret: None,
             metrics: Arc::new(ApiMetrics::default()),
@@ -1120,6 +2161,9 @@ mod tests {
                 Duration::from_secs(60),
                 Duration::from_secs(1),
             )),
+            audit: Arc::new(AuditLog::new_memory()),
+            principals: Arc::new(Vec::new()),
+            seen_principals: Arc::new(dashmap::DashSet::new()),
         };
         let _permit = acquire_execution_slot(&state).unwrap();
         let error = acquire_execution_slot(&state).unwrap_err();
@@ -1130,13 +2174,13 @@ mod tests {
     #[test]
     fn principal_execution_quota_isolated_and_reclaims_idle_entries() {
         let quota = Arc::new(PrincipalExecutionQuota::new(1));
-        let alice = quota.acquire("alice").unwrap();
-        let rejected = match quota.acquire("alice") {
+        let alice = quota.acquire("alice", None).unwrap();
+        let rejected = match quota.acquire("alice", None) {
             Err(error) => error,
             Ok(_) => panic!("same-principal request must be rejected at quota"),
         };
         assert_eq!(rejected.0, StatusCode::TOO_MANY_REQUESTS);
-        assert!(quota.acquire("bob").is_ok());
+        assert!(quota.acquire("bob", None).is_ok());
 
         drop(alice);
         assert!(!quota
@@ -1144,7 +2188,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .contains_key("alice"));
-        assert!(quota.acquire("alice").is_ok());
+        assert!(quota.acquire("alice", None).is_ok());
     }
 
     #[test]
@@ -1173,40 +2217,107 @@ mod tests {
 
     #[test]
     fn execution_store_evicts_oldest_completed_and_keeps_running_jobs() {
-        let store = ExecutionStore::new(2);
-        let active_id = Uuid::new_v4();
-        assert!(store.insert_running(active_id, None));
+        let store = JobStore::new_memory(2);
+        let active = JobRecord::new_queued(
+            Uuid::new_v4(),
+            None,
+            ExecutionRequest {
+                id: Uuid::new_v4(),
+                language: sandbox_common::Language::Python,
+                code: "print(1)".into(),
+                limits: Default::default(),
+                network: Default::default(),
+                artifacts: Vec::new(),
+            },
+            None,
+        );
+        let active_id = active.id;
+        assert!(store.insert_queued(active).unwrap());
+        store
+            .transition(&active_id, JobState::Starting, None, None)
+            .unwrap();
+        store
+            .transition(&active_id, JobState::Running, None, None)
+            .unwrap();
 
-        let completed_ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        for id in completed_ids {
-            assert!(store.insert_running(id, None));
-            store.finish(
+        let mut completed_ids = Vec::new();
+        for _ in 0..3 {
+            let id = Uuid::new_v4();
+            let rec = JobRecord::new_queued(
                 id,
-                JobStatus::Failed {
-                    error: "test failure".into(),
+                None,
+                ExecutionRequest {
+                    id,
+                    language: sandbox_common::Language::Python,
+                    code: "print(1)".into(),
+                    limits: Default::default(),
+                    network: Default::default(),
+                    artifacts: Vec::new(),
                 },
+                None,
             );
+            completed_ids.push(id);
+            assert!(store.insert_queued(rec).unwrap());
+            store
+                .transition(&id, JobState::Starting, None, None)
+                .unwrap();
+            store
+                .transition(&id, JobState::Running, None, None)
+                .unwrap();
+            store
+                .transition(&id, JobState::Failed, None, Some("test failure".into()))
+                .unwrap();
         }
 
-        assert!(matches!(store.get(&active_id), Some(JobStatus::Running)));
+        assert!(matches!(
+            store.get(&active_id).map(|r| job_status(&r)),
+            Some(JobStatus::Running)
+        ));
         assert!(store.get(&completed_ids[0]).is_none());
         assert!(store.get(&completed_ids[1]).is_some());
         assert!(store.get(&completed_ids[2]).is_some());
-        assert!(!store.insert_running(completed_ids[2], None));
+        assert!(!store
+            .insert_queued(JobRecord::new_queued(
+                completed_ids[2],
+                None,
+                ExecutionRequest {
+                    id: completed_ids[2],
+                    language: sandbox_common::Language::Python,
+                    code: "print(1)".into(),
+                    limits: Default::default(),
+                    network: Default::default(),
+                    artifacts: Vec::new(),
+                },
+                None,
+            ))
+            .unwrap());
     }
 
     #[test]
     fn execution_store_hides_jobs_from_other_owners() {
-        let store = ExecutionStore::new(2);
+        let store = JobStore::new_memory(2);
         let id = Uuid::new_v4();
-        assert!(store.insert_running(id, Some("alice".into())));
+        let rec = JobRecord::new_queued(
+            id,
+            Some("alice".into()),
+            ExecutionRequest {
+                id,
+                language: sandbox_common::Language::Python,
+                code: "print(1)".into(),
+                limits: Default::default(),
+                network: Default::default(),
+                artifacts: Vec::new(),
+            },
+            None,
+        );
+        assert!(store.insert_queued(rec).unwrap());
 
+        assert!(matches!(store.get_for_owner(&id, Some("alice")), Some(_)));
+        assert!(store.get_for_owner(&id, Some("bob")).is_none());
         assert!(matches!(
-            store.get_for(&id, Some("alice")),
+            store.get(&id).map(|r| job_status(&r)),
             Some(JobStatus::Running)
         ));
-        assert!(store.get_for(&id, Some("bob")).is_none());
-        assert!(matches!(store.get(&id), Some(JobStatus::Running)));
     }
 
     #[tokio::test]
@@ -1218,6 +2329,7 @@ mod tests {
             code: "00".into(),
             limits: Default::default(),
             network: Default::default(),
+            artifacts: Vec::new(),
         };
         let response = app
             .oneshot(
@@ -1356,8 +2468,10 @@ mod tests {
             .unwrap()
         };
         assert_eq!(
-            jwt_subject(&token(now + 3600), secret).as_deref(),
-            Some("tester")
+            jwt_principal(&token(now + 3600), secret)
+                .and_then(|result| result.ok())
+                .map(|principal| principal.id),
+            Some("jwt:tester".into())
         );
         let oversized_subject = "x".repeat(MAX_PRINCIPAL_ID_BYTES + 1);
         let oversized_token = jsonwebtoken::encode(
@@ -1369,7 +2483,7 @@ mod tests {
             &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
         )
         .unwrap();
-        assert!(jwt_subject(&oversized_token, secret).is_none());
+        assert!(jwt_principal(&oversized_token, secret).is_none());
         let app =
             router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 1);
         let job_path = format!("/v1/executions/{}", Uuid::new_v4());
@@ -1398,7 +2512,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
-        assert!(jwt_subject(&token(now + 3600), "too-short").is_none());
+        assert!(jwt_principal(&token(now + 3600), "too-short").is_none());
     }
 
     #[tokio::test]
@@ -1453,6 +2567,211 @@ mod tests {
         assert_eq!(different_principal.status(), StatusCode::NOT_FOUND);
     }
 
+    /// Helper: mint a JWT for a subject with optional roles.
+    fn mint_jwt(sub: &str, roles: &[&str], secret: &str) -> String {
+        #[derive(Serialize)]
+        struct Claims<'a> {
+            sub: &'a str,
+            exp: u64,
+            roles: Vec<&'a str>,
+        }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::HS256),
+            &Claims {
+                sub,
+                exp: now + 3600,
+                roles: roles.to_vec(),
+            },
+            &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+        )
+        .unwrap()
+    }
+
+    async fn submit_async_as(
+        app: Router,
+        body: serde_json::Value,
+        token: &str,
+    ) -> (StatusCode, Option<Uuid>) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/execute/async")
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<Uuid>(&bytes).ok();
+        (status, id)
+    }
+
+    async fn get_job_as(app: Router, id: Uuid, token: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/executions/{id}"))
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value =
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    async fn list_jobs_as(app: Router, token: &str) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/executions?limit=100")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value =
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn tenant_isolation_between_jwt_principals() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let alice = mint_jwt("alice", &[], secret);
+        let bob = mint_jwt("bob", &[], secret);
+        let carol = mint_jwt("carol", &["operator"], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        let (status, id) =
+            submit_async_as(app.clone(), python_body("print('alice')"), &alice).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("job id");
+
+        // Bob (another user) cannot see Alice's job.
+        let (status, _) = get_job_as(app.clone(), id, &bob).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Bob's list does not contain Alice's job.
+        let (status, list) = list_jobs_as(app.clone(), &bob).await;
+        assert_eq!(status, StatusCode::OK);
+        let jobs = list["jobs"].as_array().unwrap();
+        assert!(jobs
+            .iter()
+            .all(|job| job["id"].as_str() != Some(&id.to_string())));
+        // Carol (operator) can see Alice's job.
+        let (status, value) = get_job_as(app.clone(), id, &carol).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["status"].as_str(), Some("running"));
+        // Carol's list contains Alice's job.
+        let (status, list) = list_jobs_as(app.clone(), &carol).await;
+        assert_eq!(status, StatusCode::OK);
+        let jobs = list["jobs"].as_array().unwrap();
+        assert!(jobs
+            .iter()
+            .any(|job| job["id"].as_str() == Some(&id.to_string())));
+        // Bob cannot delete Alice's job (not found, not forbidden: no
+        // cross-tenant existence leak).
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/executions/{id}"))
+                    .header("authorization", format!("Bearer {bob}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        // Carol (operator, not administrator) cannot delete it either.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/executions/{id}"))
+                    .header("authorization", format!("Bearer {carol}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn audit_log_requires_administrator_and_records_submissions() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let alice = mint_jwt("alice", &[], secret);
+        let admin = mint_jwt("admin", &["administrator"], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        let (status, _) = submit_async_as(app.clone(), python_body("print('audit')"), &alice).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/audit?limit=50")
+                    .header("authorization", format!("Bearer {alice}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/audit?limit=50")
+                    .header("authorization", format!("Bearer {admin}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let events = value["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| event["event"] == "execution.submitted"
+                    && event["actor"] == "jwt:alice"),
+            "{value}"
+        );
+        // Audit chain is hash-linked: every event carries a hash.
+        assert!(events.iter().all(|event| event["hash"].is_string()));
+    }
+
     #[tokio::test]
     async fn async_execution_quota_is_per_jwt_subject_and_releases_on_completion() {
         #[derive(Serialize)]
@@ -1488,17 +2807,22 @@ mod tests {
                 burst: 100,
             },
         );
-        let long_script = "const until = Date.now() + 1000; while (Date.now() < until) {}";
+        // Python sleep jobs, not JS busy loops: two concurrent V8 isolates
+        // segfault (SIGSEGV) in this VM — a pre-existing deno_core fault
+        // (see `concurrent_javascript_busy_loops` in sandbox-runtime).
+        // The quota logic does not depend on the language.
+        let long_script = "import time; time.sleep(1)";
         let request = |sub: &str, code: &str| {
             let request = ExecutionRequest {
                 id: Uuid::new_v4(),
-                language: sandbox_common::Language::JavaScript,
+                language: sandbox_common::Language::Python,
                 code: code.into(),
                 limits: sandbox_common::ResourceLimits {
                     timeout_ms: 5000,
                     ..Default::default()
                 },
                 network: sandbox_common::NetworkPolicy::Deny,
+                artifacts: Vec::new(),
             };
             Request::builder()
                 .method("POST")
@@ -1518,7 +2842,7 @@ mod tests {
 
         let same_principal = app
             .clone()
-            .oneshot(request("alice", "console.log('must be rejected');"))
+            .oneshot(request("alice", "print('must be rejected')"))
             .await
             .unwrap();
         assert_eq!(same_principal.status(), StatusCode::TOO_MANY_REQUESTS);
@@ -1532,19 +2856,33 @@ mod tests {
 
         tokio::time::sleep(Duration::from_millis(1500)).await;
         let after_completion = app
-            .oneshot(request("alice", "console.log('slot reclaimed');"))
+            .oneshot(request("alice", "print('slot reclaimed')"))
             .await
             .unwrap();
         assert_eq!(after_completion.status(), StatusCode::ACCEPTED);
     }
 
     #[tokio::test]
-    async fn metrics_route_is_public_and_prometheus_compatible() {
+    async fn metrics_route_requires_operator_role_when_auth_is_configured() {
         let app = router_with_api_key(Arc::new(Runtime::default()), Some("secret".into()));
+        // No credentials: the auth middleware rejects before the handler.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        // API key authenticates as Administrator, which includes Operator.
         let response = app
             .oneshot(
                 Request::builder()
                     .uri("/metrics")
+                    .header("x-api-key", "secret")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -1561,5 +2899,509 @@ mod tests {
         assert!(String::from_utf8(body.to_vec())
             .unwrap()
             .contains("cortexenv_api_requests_total"));
+    }
+
+    #[tokio::test]
+    async fn metrics_route_rejects_plain_user_jwt() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let user = mint_jwt("mallory", &[], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header("authorization", format!("Bearer {user}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    async fn post_json(app: Router, uri: &str, body: String) -> StatusCode {
+        app.oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .status()
+    }
+
+    #[tokio::test]
+    async fn malformed_requests_are_rejected_before_execution() {
+        let app = router(Arc::new(Runtime::default()));
+        // Oversized code (> 16 MiB) is rejected by the request-body limit
+        // before the handler runs.
+        let oversized = "x".repeat(16 * 1024 * 1024 + 1);
+        let body = serde_json::json!({"language": "python", "code": oversized}).to_string();
+        assert_eq!(
+            post_json(app.clone(), "/v1/execute", body).await,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        // Invalid resource limits.
+        let mut limits = sandbox_common::ResourceLimits::default();
+        limits.timeout_ms = 0;
+        let body = serde_json::json!({"language": "python", "code": "print(1)", "limits": limits})
+            .to_string();
+        assert_eq!(
+            post_json(app.clone(), "/v1/execute", body).await,
+            StatusCode::BAD_REQUEST
+        );
+        // Unknown language.
+        let body = serde_json::json!({"language": "ruby", "code": "puts 1"}).to_string();
+        assert_eq!(
+            post_json(app.clone(), "/v1/execute", body).await,
+            StatusCode::BAD_REQUEST
+        );
+        // Malformed JSON.
+        let status = post_json(app.clone(), "/v1/execute", "{not json".into()).await;
+        assert!(
+            status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY,
+            "unexpected status: {status}"
+        );
+        // Unknown v1 schema version.
+        let body = serde_json::json!({
+            "schema_version": "v2",
+            "id": Uuid::new_v4(),
+            "runtime": "python",
+            "code": "print(1)",
+            "target": "local"
+        })
+        .to_string();
+        assert_eq!(
+            post_json(app.clone(), "/v1/execute", body).await,
+            StatusCode::BAD_REQUEST
+        );
+        // Empty code.
+        let body = serde_json::json!({"language": "python", "code": ""}).to_string();
+        assert_eq!(
+            post_json(app, "/v1/execute", body).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    async fn submit_async(
+        app: Router,
+        body: serde_json::Value,
+        idempotency_key: Option<&str>,
+    ) -> (StatusCode, Option<Uuid>) {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri("/v1/execute/async")
+            .header("content-type", "application/json");
+        if let Some(key) = idempotency_key {
+            request = request.header("idempotency-key", key);
+        }
+        let response = app
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let id = serde_json::from_slice::<Uuid>(&bytes).ok();
+        (status, id)
+    }
+
+    async fn get_job(app: Router, id: Uuid) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/executions/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value =
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    async fn wait_for_status(
+        app: Router,
+        id: Uuid,
+        wanted: &str,
+        attempts: u32,
+    ) -> serde_json::Value {
+        for _ in 0..attempts {
+            let (status, value) = get_job(app.clone(), id).await;
+            assert_eq!(status, StatusCode::OK);
+            if value.get("status").and_then(|s| s.as_str()) == Some(wanted) {
+                return value;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("job {id} did not reach status {wanted}");
+    }
+
+    fn python_body(code: &str) -> serde_json::Value {
+        serde_json::json!({"language": "python", "code": code})
+    }
+
+    #[tokio::test]
+    async fn async_job_completes_end_to_end() {
+        let app = router(Arc::new(Runtime::default()));
+        let (status, id) = submit_async(app.clone(), python_body("print('hello')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("job id");
+        let value = wait_for_status(app.clone(), id, "completed", 100).await;
+        assert_eq!(
+            value["result"]["stdout"].as_str().unwrap(),
+            "hello\n",
+            "{value}"
+        );
+    }
+
+    async fn wait_for_started(app: Router, wanted: u64, attempts: u32) {
+        for _ in 0..attempts {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/metrics")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let text = String::from_utf8(body.to_vec()).unwrap();
+            let line = format!("cortexenv_executions_started_total {wanted}");
+            if text.lines().any(|l| l == line) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("executions_started_total did not reach {wanted}");
+    }
+
+    #[tokio::test]
+    async fn async_job_cancel_queued_then_running() {
+        let app = router_with_queue_capacity(Arc::new(Runtime::default()), None, None, 1, 2);
+        let (status, slow_id) = submit_async(
+            app.clone(),
+            serde_json::json!({"language": "python", "code": "import time; time.sleep(10)", "limits": {"timeout_ms": 30000, "cpu_quota_millis": 1000, "memory_bytes": 134217728, "process_count": 32, "file_descriptors": 64, "output_bytes": 1048576}}),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let slow_id = slow_id.unwrap();
+        // Wait until the slow job is actually running (queue drained).
+        wait_for_started(app.clone(), 1, 50).await;
+        let (status, queued_id) =
+            submit_async(app.clone(), python_body("print('queued')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let queued_id = queued_id.unwrap();
+        // Cancel the queued job.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{queued_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = wait_for_status(app.clone(), queued_id, "failed", 50).await;
+        assert!(
+            value["error"].as_str().unwrap().contains("cancelled"),
+            "{value}"
+        );
+        // Cancel the running job too.
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{slow_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let value = wait_for_status(app.clone(), slow_id, "failed", 50).await;
+        assert!(
+            value["error"].as_str().unwrap().contains("cancelled"),
+            "{value}"
+        );
+    }
+
+    #[tokio::test]
+    async fn async_idempotency_key_returns_same_job() {
+        let app = router(Arc::new(Runtime::default()));
+        let body = python_body("print('once')");
+        let (status, first) = submit_async(app.clone(), body.clone(), Some("key-1")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let first = first.unwrap();
+        let (status, second) = submit_async(app.clone(), body.clone(), Some("key-1")).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        assert_eq!(second, Some(first));
+        let (status, _) = submit_async(
+            app.clone(),
+            python_body("print('different')"),
+            Some("key-1"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn queue_full_rejects_with_503() {
+        // Deterministic backpressure test: build a state whose single-slot
+        // queue is pre-filled and whose receiver is never polled, so the
+        // submit handler's try_send must fail with 503.
+        let (job_tx, _rx) = mpsc::channel::<Uuid>(1);
+        job_tx.try_send(Uuid::new_v4()).unwrap();
+        let state = AppState {
+            runtime: Arc::new(Runtime::default()),
+            jobs: Arc::new(JobStore::new_memory(10)),
+            job_tx,
+            queue_depth: Arc::new(AtomicUsize::new(1)),
+            queue_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            running: Arc::new(DashMap::new()),
+            held_permits: Arc::new(DashMap::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            api_key: None,
+            jwt_secret: None,
+            metrics: Arc::new(ApiMetrics::default()),
+            execution_slots: Arc::new(Semaphore::new(1)),
+            principal_execution_quota: Arc::new(PrincipalExecutionQuota::new(10)),
+            principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
+                PrincipalRequestRateConfig {
+                    requests_per_second: 100,
+                    burst: 100,
+                },
+                10,
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+            )),
+            audit: Arc::new(AuditLog::new_memory()),
+            principals: Arc::new(Vec::new()),
+            seen_principals: Arc::new(dashmap::DashSet::new()),
+        };
+        let result = execute_async(
+            State(state),
+            Extension(None),
+            axum::http::HeaderMap::new(),
+            Json(python_body("print('queued')")),
+        )
+        .await;
+        let error = result.expect_err("full queue must reject the submission");
+        assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.1, "job queue is full");
+    }
+
+    #[tokio::test]
+    async fn list_executions_paginates() {
+        let app = router(Arc::new(Runtime::default()));
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let (status, id) =
+                submit_async(app.clone(), python_body(&format!("print({i})")), None).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            ids.push(id.unwrap());
+        }
+        for id in &ids {
+            wait_for_status(app.clone(), *id, "completed", 100).await;
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/executions?limit=2")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let page1: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page1["jobs"].as_array().unwrap().len(), 2);
+        let cursor = page1["next_cursor"].as_str().unwrap().to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/executions?limit=2&cursor={cursor}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let page2: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page2["jobs"].as_array().unwrap().len(), 1);
+        assert!(page2["next_cursor"].is_null());
+    }
+
+    #[tokio::test]
+    async fn artifact_upload_download_round_trip() {
+        let app = router(Arc::new(Runtime::default()));
+        let (status, id) = submit_async(app.clone(), python_body("print('ok')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.unwrap();
+        wait_for_status(app.clone(), id, "completed", 100).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/executions/{id}/artifacts"))
+                    .header("x-artifact-name", "notes.txt")
+                    .header("content-type", "text/plain")
+                    .body(Body::from("hello artifact"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let entry: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let sha256 = entry["sha256"].as_str().unwrap().to_string();
+        assert_eq!(entry["size_bytes"], 14);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/artifacts/{sha256}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"hello artifact");
+    }
+
+    #[tokio::test]
+    async fn durable_jobs_survive_router_rebuild() {
+        let dir = std::env::temp_dir().join(format!("cortexenv-api-{}", Uuid::new_v4()));
+        let (app, _state) = server_with_data_dir(Arc::new(Runtime::default()), None, None, 4, &dir);
+        let (status, id) = submit_async(app.clone(), python_body("print('durable')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.unwrap();
+        wait_for_status(app.clone(), id, "completed", 100).await;
+        drop(app);
+        drop(_state);
+        let (app2, _state2) =
+            server_with_data_dir(Arc::new(Runtime::default()), None, None, 4, &dir);
+        let (status, value) = get_job(app2, id).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(value["status"], "completed");
+        assert_eq!(value["result"]["stdout"], "durable\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sync_execute_collects_requested_artifacts() {
+        let dir = std::env::temp_dir().join(format!("cortexenv-api-{}", Uuid::new_v4()));
+        let (app, _state) = server_with_data_dir(Arc::new(Runtime::default()), None, None, 4, &dir);
+        let body = serde_json::json!({
+            "schema_version": "v1",
+            "id": Uuid::new_v4(),
+            "runtime": "python",
+            "code": "open('report.csv', 'w').write('a,b\\n1,2\\n')",
+            "artifacts": [{"path": "report.csv", "media_type": "text/csv"}],
+            "target": "local"
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["artifacts"].as_array().unwrap().len(), 1);
+        let sha256 = result["artifacts"][0]["sha256"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/artifacts/{sha256}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&bytes[..], b"a,b\n1,2\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn delete_execution_removes_terminal_job() {
+        let app = router(Arc::new(Runtime::default()));
+        let (status, id) = submit_async(app.clone(), python_body("print('bye')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.unwrap();
+        wait_for_status(app.clone(), id, "completed", 100).await;
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("DELETE")
+                    .uri(format!("/v1/executions/{id}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        let (status, _) = get_job(app, id).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 }

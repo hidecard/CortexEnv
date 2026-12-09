@@ -47,6 +47,7 @@ pub(super) fn execute_wasm_sync(
         timed_out: false,
         duration_ms: started.elapsed().as_millis(),
         completed_at: chrono::Utc::now(),
+        artifacts: Vec::new(),
     })
 }
 
@@ -74,6 +75,7 @@ mod tests {
             code: grow_beyond_limit.into(),
             limits,
             network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
         };
         let engine = create_engine().unwrap();
 

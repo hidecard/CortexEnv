@@ -17,6 +17,7 @@ thiserror = "1"
 tracing = "0.1"
 bytes = "1"
 hex = "0.4"
+sha2 = "0.10"
 chrono = { version = "0.4", features = ["serde"] }
 
 [target.'cfg(all(target_os = "linux", not(target_env = "uclibc")))'.dependencies]

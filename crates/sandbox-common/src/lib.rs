@@ -137,6 +137,9 @@ pub struct ExecutionRequest {
     /// Network policy.
     #[serde(default)]
     pub network: NetworkPolicy,
+    /// Output artifacts to collect from the execution workspace.
+    #[serde(default)]
+    pub artifacts: Vec<crate::contract::ArtifactRequest>,
 }
 impl ExecutionRequest {
     /// Validate request shape and limits.
@@ -145,6 +148,14 @@ impl ExecutionRequest {
             return Err(SandboxError::InvalidRequest(
                 "code must be non-empty and <= 16 MiB".into(),
             ));
+        }
+        if self.artifacts.len() > crate::contract::ArtifactRequest::MAX_ARTIFACTS {
+            return Err(SandboxError::InvalidRequest(
+                "at most 16 artifacts may be requested".into(),
+            ));
+        }
+        for artifact in &self.artifacts {
+            artifact.validate()?;
         }
         self.limits.validate()
     }
@@ -167,6 +178,9 @@ pub struct ExecutionResult {
     pub duration_ms: u128,
     /// Completion time.
     pub completed_at: DateTime<Utc>,
+    /// Collected output artifacts (metadata only; bytes live in the artifact store).
+    #[serde(default)]
+    pub artifacts: Vec<contract::ArtifactManifestEntry>,
 }
 
 /// Errors exposed by the engine.

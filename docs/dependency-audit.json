@@ -1,0 +1,664 @@
+{
+  "packages_in_lockfile": 565,
+  "distinct_crates": 499,
+  "advisories_checked": 240,
+  "vulnerable_findings": [
+    {
+      "id": "RUSTSEC-2025-0056",
+      "package": "adler",
+      "version": "1.0.2",
+      "title": "adler crate is unmaintained, use adler2 instead",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2025-0141",
+      "package": "bincode",
+      "version": "1.3.3",
+      "title": "Bincode is unmaintained",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0543",
+      "package": "chrono",
+      "version": "0.4.45",
+      "title": "chrono is unmaintained",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2025-0057",
+      "package": "fxhash",
+      "version": "0.2.1",
+      "title": "fxhash - no longer maintained",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2020-0146",
+      "package": "generic-array",
+      "version": "0.14.7",
+      "title": "arr! macro erases lifetimes",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2024-0436",
+      "package": "paste",
+      "version": "1.0.15",
+      "title": "paste - no longer maintained",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2024-0439",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Race condition could lead to WebAssembly control-flow integrity and type safety violations",
+      "cvss": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:N/I:L/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2024-0439",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Race condition could lead to WebAssembly control-flow integrity and type safety violations",
+      "cvss": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:N/I:L/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2024-0440",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Runtime crash when combining tail calls with stack traces",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2024-0440",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Runtime crash when combining tail calls with stack traces",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2025-0046",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Host panic with `fd_renumber` WASIp1 function",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:L/UI:N/S:U/C:N/I:N/A:L",
+      "patched": [
+        ">= 34.0.2",
+        ">= 33.0.2, < 34.0.0",
+        ">= 24.0.4, < 25.0.0"
+      ]
+    },
+    {
+      "id": "RUSTSEC-2025-0118",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Unsound API access to a WebAssembly shared linear memory",
+      "cvss": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:N/I:L/A:N",
+      "patched": [
+        ">= 38.0.4",
+        ">= 37.0.3, < 38.0.0",
+        ">= 36.0.3, < 37.0.0",
+        ">= 24.0.5, < 25.0.0"
+      ]
+    },
+    {
+      "id": "RUSTSEC-2026-0020",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Guest-controlled resource exhaustion in WASI implementations",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0020",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Guest-controlled resource exhaustion in WASI implementations",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0021",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Panic adding excessive fields to a `wasi:http/types.fields` instance",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0021",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Panic adding excessive fields to a `wasi:http/types.fields` instance",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0085",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Panic when lifting `flags` component value",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0085",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Panic when lifting `flags` component value",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0086",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Host data leakage with 64-bit tables and Winch",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:L/VI:N/VA:N/SC:L/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0086",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Host data leakage with 64-bit tables and Winch",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:L/VI:N/VA:N/SC:L/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0087",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Wasmtime segfault or unused out-of-sandbox load with `f64x2.splat` operator on Cranelift x86-64",
+      "cvss": "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0087",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Wasmtime segfault or unused out-of-sandbox load with `f64x2.splat` operator on Cranelift x86-64",
+      "cvss": "CVSS:4.0/AV:L/AC:L/AT:P/PR:L/UI:A/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0088",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Data leakage between pooling allocator instances",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:N/VA:N/SC:L/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0088",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Data leakage between pooling allocator instances",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:N/VA:N/SC:L/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0089",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Host panic when Winch compiler executes `table.fill`",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0089",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Host panic when Winch compiler executes `table.fill`",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0091",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Out-of-bounds write or crash when transcoding component model strings",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0091",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Out-of-bounds write or crash when transcoding component model strings",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0092",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Panic when transcoding misaligned component model UTF-16 strings",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0092",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Panic when transcoding misaligned component model UTF-16 strings",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0093",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Heap OOB read in component model UTF-16 to latin1+utf16 string transcoding",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0093",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Heap OOB read in component model UTF-16 to latin1+utf16 string transcoding",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0094",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Improperly masked return value from `table.grow` with Winch compiler backend",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0094",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Improperly masked return value from `table.grow` with Winch compiler backend",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0095",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Wasmtime with Winch compiler backend may allow a sandbox-escaping memory access",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0095",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Wasmtime with Winch compiler backend may allow a sandbox-escaping memory access",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0096",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Miscompiled guest heap access enables sandbox escape on aarch64 Cranelift",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0096",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Miscompiled guest heap access enables sandbox escape on aarch64 Cranelift",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:H/VI:H/VA:H/SC:H/SI:H/SA:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0114",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Panic when allocating a table exceeding the size of the host's address space",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0114",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Panic when allocating a table exceeding the size of the host's address space",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0222",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Stores can mix up type indices between engines",
+      "cvss": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:L/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0222",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Stores can mix up type indices between engines",
+      "cvss": "CVSS:3.1/AV:L/AC:H/PR:H/UI:R/S:U/C:L/I:L/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0269",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Filesystem sandbox escape when paths or symlinks contain trailing slashes",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:H/VI:H/VA:L/SC:H/SI:H/SA:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0269",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Filesystem sandbox escape when paths or symlinks contain trailing slashes",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:P/VC:H/VI:H/VA:L/SC:H/SI:H/SA:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0316",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Dynamic record lifting can allocate beyond the hostcall fuel limit",
+      "cvss": "CVSS:4.0/AV:A/AC:H/AT:P/PR:L/UI:P/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0316",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Dynamic record lifting can allocate beyond the hostcall fuel limit",
+      "cvss": "CVSS:4.0/AV:A/AC:H/AT:P/PR:L/UI:P/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0363",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Component-model handle tables are capped only per instance and charged to no limit",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0363",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Component-model handle tables are capped only per instance and charged to no limit",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0379",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Cranelift backend on aarch64 can jump to incorrect target on large Wasm `br_table` instruction",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0379",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Cranelift backend on aarch64 can jump to incorrect target on large Wasm `br_table` instruction",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0380",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Bit-packing in Cranelift compiler causes silent overflow and miscompilation",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0380",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Bit-packing in Cranelift compiler causes silent overflow and miscompilation",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:C/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0424",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Unchecked memory usage in transferring borrowed resources between components",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0424",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Unchecked memory usage in transferring borrowed resources between components",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0566",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "wasmtime-wasi: Unbounded host memory growth via empty writes to `AsyncWriteStream`",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0566",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "wasmtime-wasi: Unbounded host memory growth via empty writes to `AsyncWriteStream`",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0569",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Panic in `Caller::get_module_export` when a host function isn't called from WebAssembly",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0569",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Panic in `Caller::get_module_export` when a host function isn't called from WebAssembly",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0571",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "wasmtime-wasi-http: Empty Body Writes can result in Unbound Heap Usage with HTTP/2",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0571",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "wasmtime-wasi-http: Empty Body Writes can result in Unbound Heap Usage with HTTP/2",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0633",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Memory corruption when a non-exported module from a component is instantiated",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0633",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Memory corruption when a non-exported module from a component is instantiated",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:L/VI:L/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0634",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Cranelift spillslot offsets wrap for very large function frames",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0634",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Cranelift spillslot offsets wrap for very large function frames",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0637",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Cranelift: various jump offsets could overflow at extreme ends of ranges.",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0637",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Cranelift: various jump offsets could overflow at extreme ends of ranges.",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0638",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Fuel amplification: Cranelift LICM can cause execution time superlinear in fuel use",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0638",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Fuel amplification: Cranelift LICM can cause execution time superlinear in fuel use",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0639",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Wasm bulk memory operations (`memory.copy`, `memory.fill`) lack Spectre guards",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0639",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Wasm bulk memory operations (`memory.copy`, `memory.fill`) lack Spectre guards",
+      "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:N/A:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0640",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Invalid roots returned from struct/array downcasts on `OwnedRooted`/`ManuallyRooted`",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0640",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Invalid roots returned from struct/array downcasts on `OwnedRooted`/`ManuallyRooted`",
+      "cvss": "CVSS:3.1/AV:L/AC:L/PR:N/UI:R/S:U/C:N/I:N/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0642",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Stale stack limit on cross-thread re-entry allows guest to overflow stack",
+      "cvss": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0642",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Stale stack limit on cross-thread re-entry allows guest to overflow stack",
+      "cvss": "CVSS:3.1/AV:N/AC:H/PR:N/UI:N/S:U/C:N/I:N/A:L",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0646",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Component self-instantiation with resources may lead to runtime panics",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0646",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Component self-instantiation with resources may lead to runtime panics",
+      "cvss": "CVSS:4.0/AV:N/AC:L/AT:P/PR:L/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0648",
+      "package": "wasmtime",
+      "version": "24.0.13",
+      "title": "Lists of zero-sized types consume no hostcall fuel; guest can stall host",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0648",
+      "package": "wasmtime",
+      "version": "28.0.1",
+      "title": "Lists of zero-sized types consume no hostcall fuel; guest can stall host",
+      "cvss": "CVSS:4.0/AV:N/AC:H/AT:P/PR:L/UI:N/VC:N/VI:N/VA:L/SC:N/SI:N/SA:N",
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0371",
+      "package": "zbus_names",
+      "version": "4.3.5",
+      "title": "`zbus_names` is unmaintained",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0370",
+      "package": "zvariant",
+      "version": "5.15.1",
+      "title": "`zvariant` is unmaintained",
+      "cvss": null,
+      "patched": []
+    },
+    {
+      "id": "RUSTSEC-2026-0372",
+      "package": "zvariant_derive",
+      "version": "5.15.1",
+      "title": "`zvariant_derive` is unmaintained",
+      "cvss": null,
+      "patched": []
+    }
+  ]
+}

@@ -1,9 +1,19 @@
 //! Linux seccomp-BPF policy compilation and child-thread installation.
 //!
-//! These policies reduce syscall attack surface but are not a complete sandbox.
-//! They must be installed in a dedicated, single-threaded child before loading a
-//! runtime. Namespaces, filesystem policy, cgroups, and parent supervision remain
-//! separate required controls.
+//! Policies are **allowlists**: every syscall not listed is denied with
+//! `EPERM`. They must be installed in a dedicated, single-threaded child
+//! before loading a runtime. Namespaces, filesystem policy, cgroups, and
+//! parent supervision remain separate required controls.
+//!
+//! The allowlists are deliberately conservative. The Python profile is the
+//! only one wired into a launch path (the native child supervisor); the
+//! WASM and JavaScript profiles are defined for the future out-of-process
+//! helper binaries those runtimes still need, and are currently unused.
+//! Network syscalls (`socket`, `connect`, `bind`, `listen`, `accept`,
+//! `sendto`, `recvfrom`, …) are denied in every profile, so
+//! `NetworkPolicy::Deny` is enforced by the kernel, not just by convention.
+//! Process-spawning syscalls (`execve`, `fork`, `clone`) are only in the
+//! Python profile, because only Python runs user code that spawns children.
 
 use sandbox_common::SandboxError;
 use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
@@ -12,8 +22,15 @@ use std::{collections::BTreeMap, convert::TryInto};
 /// Runtime-specific seccomp profile selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeccompProfile {
-    /// Baseline profile for a WASM child supervisor.
+    /// Allowlist for a future out-of-process WASM helper. Unused: WASM
+    /// still runs in-process in Wasmtime.
     Wasm,
+    /// Allowlist for a future out-of-process JavaScript helper. Unused:
+    /// JavaScript still runs in-process in `deno_core`.
+    JavaScript,
+    /// Allowlist for the Python child supervisor. This is the only profile
+    /// installed by a launch path.
+    Python,
 }
 
 /// Compile and install the selected profile on the calling thread.
@@ -22,44 +39,221 @@ pub enum SeccompProfile {
 /// single-threaded child that has not loaded user code. `seccompiler::apply_filter`
 /// applies this filter to the current thread; future threads inherit it.
 pub(super) fn apply_seccomp_profile(profile: SeccompProfile) -> Result<(), SandboxError> {
-    install_denylist(blocked_syscalls(profile))
+    install_allowlist(&profile_allowlist(profile))
 }
 
 #[cfg(test)]
 fn compile_seccomp_profile(profile: SeccompProfile) -> Result<BpfProgram, SandboxError> {
-    compile_denylist(blocked_syscalls(profile))
+    compile_allowlist(&profile_allowlist(profile))
 }
 
-fn blocked_syscalls(profile: SeccompProfile) -> &'static [i64] {
+/// Syscalls every profile allows: plain file I/O, memory management,
+/// signals, clocks, identity reads, and process/thread primitives that do
+/// not create new processes, change identity, or touch the network.
+fn base_allowlist() -> &'static [i64] {
+    &[
+        libc::SYS_read,
+        libc::SYS_write,
+        libc::SYS_readv,
+        libc::SYS_writev,
+        libc::SYS_pread64,
+        libc::SYS_preadv,
+        libc::SYS_preadv2,
+        libc::SYS_pwrite64,
+        libc::SYS_pwritev,
+        libc::SYS_pwritev2,
+        libc::SYS_openat,
+        libc::SYS_openat2,
+        libc::SYS_close,
+        libc::SYS_close_range,
+        libc::SYS_fstat,
+        libc::SYS_newfstatat,
+        libc::SYS_statx,
+        libc::SYS_lstat,
+        libc::SYS_stat,
+        libc::SYS_lseek,
+        libc::SYS_fcntl,
+        libc::SYS_flock,
+        libc::SYS_ftruncate,
+        libc::SYS_truncate,
+        libc::SYS_fallocate,
+        libc::SYS_fsync,
+        libc::SYS_fdatasync,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        libc::SYS_chmod,
+        libc::SYS_utimensat,
+        libc::SYS_access,
+        libc::SYS_faccessat,
+        libc::SYS_faccessat2,
+        libc::SYS_readlink,
+        libc::SYS_readlinkat,
+        libc::SYS_getdents64,
+        libc::SYS_getdents,
+        libc::SYS_unlink,
+        libc::SYS_unlinkat,
+        libc::SYS_mkdir,
+        libc::SYS_mkdirat,
+        libc::SYS_rmdir,
+        libc::SYS_rename,
+        libc::SYS_renameat,
+        libc::SYS_renameat2,
+        libc::SYS_link,
+        libc::SYS_linkat,
+        libc::SYS_symlink,
+        libc::SYS_symlinkat,
+        libc::SYS_creat,
+        libc::SYS_getxattr,
+        libc::SYS_lgetxattr,
+        libc::SYS_fgetxattr,
+        libc::SYS_listxattr,
+        libc::SYS_llistxattr,
+        libc::SYS_flistxattr,
+        libc::SYS_sendfile,
+        libc::SYS_copy_file_range,
+        libc::SYS_mmap,
+        libc::SYS_munmap,
+        libc::SYS_mprotect,
+        libc::SYS_mremap,
+        libc::SYS_msync,
+        libc::SYS_madvise,
+        libc::SYS_mincore,
+        libc::SYS_brk,
+        libc::SYS_membarrier,
+        libc::SYS_rt_sigaction,
+        libc::SYS_rt_sigprocmask,
+        libc::SYS_rt_sigreturn,
+        libc::SYS_rt_sigpending,
+        libc::SYS_rt_sigtimedwait,
+        libc::SYS_rt_sigqueueinfo,
+        libc::SYS_rt_tgsigqueueinfo,
+        libc::SYS_rt_sigsuspend,
+        libc::SYS_sigaltstack,
+        libc::SYS_pause,
+        libc::SYS_ioctl,
+        libc::SYS_poll,
+        libc::SYS_ppoll,
+        libc::SYS_select,
+        libc::SYS_pselect6,
+        libc::SYS_epoll_create,
+        libc::SYS_epoll_create1,
+        libc::SYS_epoll_ctl,
+        libc::SYS_epoll_wait,
+        libc::SYS_epoll_pwait,
+        libc::SYS_epoll_pwait2,
+        libc::SYS_eventfd,
+        libc::SYS_eventfd2,
+        libc::SYS_signalfd,
+        libc::SYS_signalfd4,
+        libc::SYS_timerfd_create,
+        libc::SYS_timerfd_settime,
+        libc::SYS_timerfd_gettime,
+        libc::SYS_pipe,
+        libc::SYS_pipe2,
+        libc::SYS_dup,
+        libc::SYS_dup2,
+        libc::SYS_dup3,
+        libc::SYS_futex,
+        libc::SYS_futex_waitv,
+        libc::SYS_set_robust_list,
+        libc::SYS_get_robust_list,
+        libc::SYS_rseq,
+        libc::SYS_getpid,
+        libc::SYS_getppid,
+        libc::SYS_gettid,
+        libc::SYS_getuid,
+        libc::SYS_geteuid,
+        libc::SYS_getgid,
+        libc::SYS_getegid,
+        libc::SYS_getgroups,
+        libc::SYS_getresuid,
+        libc::SYS_getresgid,
+        libc::SYS_getsid,
+        libc::SYS_getpgid,
+        libc::SYS_getpgrp,
+        libc::SYS_getcwd,
+        libc::SYS_chdir,
+        libc::SYS_fchdir,
+        libc::SYS_umask,
+        libc::SYS_getrlimit,
+        libc::SYS_prlimit64,
+        libc::SYS_clock_gettime,
+        libc::SYS_clock_getres,
+        libc::SYS_clock_nanosleep,
+        libc::SYS_gettimeofday,
+        libc::SYS_time,
+        libc::SYS_times,
+        libc::SYS_nanosleep,
+        libc::SYS_alarm,
+        libc::SYS_getitimer,
+        libc::SYS_setitimer,
+        libc::SYS_timer_create,
+        libc::SYS_timer_settime,
+        libc::SYS_timer_gettime,
+        libc::SYS_timer_delete,
+        libc::SYS_timer_getoverrun,
+        libc::SYS_sched_yield,
+        libc::SYS_sched_getaffinity,
+        libc::SYS_sched_setaffinity,
+        libc::SYS_sched_getparam,
+        libc::SYS_sched_setparam,
+        libc::SYS_sched_getscheduler,
+        libc::SYS_sched_setscheduler,
+        libc::SYS_sched_get_priority_max,
+        libc::SYS_sched_get_priority_min,
+        libc::SYS_sched_rr_get_interval,
+        libc::SYS_sched_getattr,
+        libc::SYS_sched_setattr,
+        libc::SYS_getpriority,
+        libc::SYS_setpriority,
+        libc::SYS_getrusage,
+        libc::SYS_sysinfo,
+        libc::SYS_uname,
+        libc::SYS_getrandom,
+        libc::SYS_statfs,
+        libc::SYS_fstatfs,
+        libc::SYS_getcpu,
+        libc::SYS_arch_prctl,
+        libc::SYS_set_thread_area,
+        libc::SYS_get_thread_area,
+        libc::SYS_prctl,
+        libc::SYS_kill,
+        libc::SYS_tkill,
+        libc::SYS_tgkill,
+        libc::SYS_restart_syscall,
+        libc::SYS_exit,
+        libc::SYS_exit_group,
+        libc::SYS_wait4,
+        libc::SYS_waitid,
+    ]
+}
+
+/// Allowlist for one profile. WASM and JavaScript share the base list;
+/// Python adds the process-spawning syscalls.
+fn profile_allowlist(profile: SeccompProfile) -> Vec<i64> {
     match profile {
-        SeccompProfile::Wasm => &[
-            libc::SYS_ptrace,
-            libc::SYS_mount,
-            libc::SYS_umount2,
-            libc::SYS_pivot_root,
-            libc::SYS_chroot,
-            libc::SYS_setns,
-            libc::SYS_unshare,
-            libc::SYS_bpf,
-            libc::SYS_perf_event_open,
-            libc::SYS_kexec_load,
-            libc::SYS_init_module,
-            libc::SYS_finit_module,
-            libc::SYS_delete_module,
-            libc::SYS_reboot,
-            libc::SYS_swapon,
-            libc::SYS_swapoff,
-            libc::SYS_open_by_handle_at,
-            libc::SYS_userfaultfd,
-            libc::SYS_io_uring_setup,
-            libc::SYS_io_uring_enter,
-            libc::SYS_io_uring_register,
-        ],
+        SeccompProfile::Wasm | SeccompProfile::JavaScript => base_allowlist().to_vec(),
+        SeccompProfile::Python => python_allowlist(),
     }
 }
 
-fn compile_denylist(blocked_syscalls: &[i64]) -> Result<BpfProgram, SandboxError> {
-    let rules = blocked_syscalls
+/// The Python profile is the base allowlist plus process-spawning syscalls.
+/// It is built lazily because it concatenates two static slices.
+fn python_allowlist() -> Vec<i64> {
+    let mut allowed = base_allowlist().to_vec();
+    allowed.extend_from_slice(&[
+        libc::SYS_execve,
+        libc::SYS_execveat,
+        libc::SYS_fork,
+        libc::SYS_vfork,
+        libc::SYS_clone,
+        libc::SYS_clone3,
+    ]);
+    allowed
+}
+
+fn compile_allowlist(allowed_syscalls: &[i64]) -> Result<BpfProgram, SandboxError> {
+    let rules = allowed_syscalls
         .iter()
         .copied()
         .map(|syscall| (syscall, Vec::new()))
@@ -67,10 +261,12 @@ fn compile_denylist(blocked_syscalls: &[i64]) -> Result<BpfProgram, SandboxError
     let target_arch: TargetArch = std::env::consts::ARCH
         .try_into()
         .map_err(|_| SandboxError::Isolation)?;
+    // Mismatch (any syscall not in the allowlist) -> EPERM; a listed
+    // syscall matches unconditionally (empty rule vector) -> Allow.
     let filter = SeccompFilter::new(
         rules,
-        SeccompAction::Allow,
         SeccompAction::Errno(libc::EPERM as u32),
+        SeccompAction::Allow,
         target_arch,
     )
     .map_err(|_| SandboxError::Isolation)?;
@@ -78,8 +274,8 @@ fn compile_denylist(blocked_syscalls: &[i64]) -> Result<BpfProgram, SandboxError
     filter.try_into().map_err(|_| SandboxError::Isolation)
 }
 
-fn install_denylist(blocked_syscalls: &[i64]) -> Result<(), SandboxError> {
-    let program = compile_denylist(blocked_syscalls)?;
+fn install_allowlist(allowed_syscalls: &[i64]) -> Result<(), SandboxError> {
+    let program = compile_allowlist(allowed_syscalls)?;
     seccompiler::apply_filter(&program).map_err(|_| SandboxError::Isolation)
 }
 
@@ -89,22 +285,107 @@ mod tests {
     use nix::unistd::getpid;
 
     #[test]
-    fn wasm_profile_compiles_for_the_host_architecture() {
+    fn all_profiles_compile_for_the_host_architecture() {
         assert!(compile_seccomp_profile(SeccompProfile::Wasm).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::JavaScript).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::Python).is_ok());
     }
 
     #[test]
-    fn installed_filter_denies_getpid_independent_of_host_privileges() {
+    fn python_profile_allows_process_spawning_but_wasm_does_not() {
+        let python = python_allowlist();
+        for syscall in [
+            libc::SYS_execve,
+            libc::SYS_fork,
+            libc::SYS_clone,
+            libc::SYS_clone3,
+        ] {
+            assert!(python.contains(&syscall));
+        }
+        assert!(!base_allowlist().contains(&libc::SYS_execve));
+        assert!(!base_allowlist().contains(&libc::SYS_fork));
+    }
+
+    #[test]
+    fn no_profile_allows_network_or_privilege_syscalls() {
+        for allowed in [base_allowlist().to_vec(), python_allowlist()] {
+            for syscall in [
+                libc::SYS_socket,
+                libc::SYS_connect,
+                libc::SYS_bind,
+                libc::SYS_listen,
+                libc::SYS_accept,
+                libc::SYS_accept4,
+                libc::SYS_sendto,
+                libc::SYS_recvfrom,
+                libc::SYS_mount,
+                libc::SYS_umount2,
+                libc::SYS_pivot_root,
+                libc::SYS_chroot,
+                libc::SYS_ptrace,
+                libc::SYS_setns,
+                libc::SYS_unshare,
+                libc::SYS_bpf,
+                libc::SYS_init_module,
+                libc::SYS_setuid,
+                libc::SYS_setgid,
+                libc::SYS_capset,
+                libc::SYS_reboot,
+                libc::SYS_kexec_load,
+                libc::SYS_swapon,
+                libc::SYS_io_uring_setup,
+                libc::SYS_userfaultfd,
+                libc::SYS_open_by_handle_at,
+                libc::SYS_seccomp,
+                libc::SYS_setsid,
+                libc::SYS_setpgid,
+                libc::SYS_mknod,
+                libc::SYS_memfd_create,
+            ] {
+                assert!(
+                    !allowed.contains(&syscall),
+                    "syscall {syscall} must not be in an allowlist"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[allow(unsafe_code)]
+    fn installed_python_filter_allows_getpid_and_denies_mount_and_socket() {
         let result = std::thread::spawn(|| {
             capctl::prctl::set_no_new_privs().map_err(|_| SandboxError::Isolation)?;
-            install_denylist(&[libc::SYS_getpid])?;
-            (getpid().as_raw() == -1)
-                .then_some(())
-                .ok_or(SandboxError::Isolation)
+            install_allowlist(&python_allowlist())?;
+            // Allowed: getpid must succeed.
+            if getpid().as_raw() == -1 {
+                return Err(SandboxError::Isolation);
+            }
+            // Denied: mount must fail with EPERM (1), not EINVAL/EFAULT.
+            let mount = unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                )
+            };
+            if mount != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                return Err(SandboxError::Isolation);
+            }
+            // Denied: socket must fail with EPERM.
+            let socket = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) };
+            if socket != -1 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                return Err(SandboxError::Isolation);
+            }
+            Ok(())
         })
         .join()
         .expect("seccomp test thread must not panic");
 
-        assert!(result.is_ok(), "the BPF filter must deny getpid");
+        assert!(
+            result.is_ok(),
+            "the allowlist must allow getpid and deny mount/socket"
+        );
     }
 }

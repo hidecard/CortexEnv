@@ -13,18 +13,21 @@ COPY crates/sandbox-runtime/Cargo.toml crates/sandbox-runtime/Cargo.toml
 COPY crates/sandbox-api/Cargo.toml crates/sandbox-api/Cargo.toml
 COPY crates/sandbox-agent/Cargo.toml crates/sandbox-agent/Cargo.toml
 COPY crates/sandbox-cli/Cargo.toml crates/sandbox-cli/Cargo.toml
+COPY crates/sandbox-supervisor/Cargo.toml crates/sandbox-supervisor/Cargo.toml
 COPY src src
 COPY crates crates
 
-RUN cargo build -p sandbox-api --bin cortexenv-server --release
+RUN cargo build -p sandbox-api --bin cortexenv-server --release \
+    && cargo build -p sandbox-supervisor --release
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates wget python3-minimal bubblewrap \
+    && apt-get install -y --no-install-recommends ca-certificates wget python3-minimal \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --create-home --uid 10001 cortexenv
 
 COPY --from=builder /app/target/release/cortexenv-server /usr/local/bin/cortexenv-server
+COPY --from=builder /app/target/release/cortexenv-supervisor /usr/local/bin/cortexenv-supervisor
 
 USER cortexenv
 ENV CORTEXENV_BIND=0.0.0.0:8080

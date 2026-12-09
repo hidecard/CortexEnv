@@ -18,6 +18,7 @@ members = [
     "crates/sandbox-api",
     "crates/sandbox-agent",
     "crates/sandbox-cli",
+    "crates/sandbox-supervisor",
 ]
 resolver = "2"
 

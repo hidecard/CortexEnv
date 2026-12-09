@@ -17,6 +17,7 @@ impl ExecutionRequestV1 {
             code: self.code,
             limits: self.resources,
             network: self.network,
+            artifacts: self.artifacts,
         };
         request.validate()?;
         Ok(request)
@@ -46,11 +47,6 @@ impl ExecutionRequestV1 {
         if self.workspace.is_some() {
             return Err(SandboxError::UnsupportedFeature("workspace binding".into()));
         }
-        if !self.artifacts.is_empty() {
-            return Err(SandboxError::UnsupportedFeature(
-                "artifact inputs or outputs".into(),
-            ));
-        }
         Ok(())
     }
 
@@ -61,6 +57,7 @@ impl ExecutionRequestV1 {
             code: self.code.clone(),
             limits: self.resources.clone(),
             network: self.network.clone(),
+            artifacts: self.artifacts.clone(),
         }
     }
 }
@@ -115,17 +112,10 @@ mod tests {
             id: "workspace-1".into(),
         });
 
-        let mut artifacts = request();
-        artifacts.artifacts.push(ArtifactRequest {
-            path: "report.html".into(),
-            media_type: "text/html".into(),
-        });
-
         let cases = [
             (versioned_runtime, "runtime version pinning"),
             (entrypoint, "custom runtime entrypoint"),
             (workspace, "workspace binding"),
-            (artifacts, "artifact inputs or outputs"),
         ];
         for (request, expected) in cases {
             assert!(matches!(
@@ -133,6 +123,39 @@ mod tests {
                 Err(SandboxError::UnsupportedFeature(feature)) if feature == expected
             ));
         }
+    }
+
+    #[test]
+    fn artifact_requests_survive_conversion_and_validate_paths() {
+        let mut request = request();
+        request.artifacts.push(ArtifactRequest {
+            path: "report.csv".into(),
+            media_type: "text/csv".into(),
+        });
+        let converted = request.into_execution_request().unwrap();
+        assert_eq!(converted.artifacts.len(), 1);
+        assert_eq!(converted.artifacts[0].path, "report.csv");
+
+        for bad_path in [
+            "../escape.csv",
+            "/absolute.csv",
+            "a/../b.csv",
+            "",
+            "a\\b.csv",
+        ] {
+            let mut bad = self::request();
+            bad.artifacts.push(ArtifactRequest {
+                path: bad_path.into(),
+                media_type: "text/csv".into(),
+            });
+            assert!(bad.into_execution_request().is_err(), "path={bad_path}");
+        }
+        let mut bad_media = self::request();
+        bad_media.artifacts.push(ArtifactRequest {
+            path: "report.csv".into(),
+            media_type: "not-a-media-type".into(),
+        });
+        assert!(bad_media.into_execution_request().is_err());
     }
 
     #[test]
