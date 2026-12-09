@@ -38,7 +38,7 @@ use crate::{
 use sandbox_common::{
     ExecutionRequest, ExecutionResult, Language, NetworkPolicy, ResourceLimits, SandboxError,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -147,7 +147,8 @@ pub enum ReActAction {
 }
 
 /// One sandbox execution inside a run (partial-result record).
-#[derive(Debug, Clone)]
+/// Serializable so sessions can persist tool state across executions.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentStep {
     /// Runtime the code ran on.
     pub language: Language,
@@ -256,6 +257,18 @@ pub enum ReActError {
     Sandbox(#[from] SandboxError),
 }
 
+/// Budget usage of one run, returned even when the run fails so a
+/// session can keep cumulative totals.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RunTotals {
+    /// Model calls made during the run.
+    pub model_calls: usize,
+    /// Estimated tokens consumed during the run.
+    pub tokens_estimated: usize,
+    /// Repair executions used during the run.
+    pub repairs: usize,
+}
+
 /// Provider-neutral bounded ReAct agent.
 pub struct ReActAgent<M, T> {
     model: M,
@@ -281,8 +294,38 @@ where
     /// exhausted. Budget exhaustion is a terminal error: the caller gets
     /// the reason, not a silent stop.
     pub async fn run(&self, task: &str) -> Result<AgentOutcome, ReActError> {
+        let (result, _, _, _) = self.run_resuming(task, Vec::new(), Vec::new()).await;
+        result
+    }
+
+    /// Run a task, resuming from a prior conversation history and prior
+    /// tool steps (Phase 14 sessions). Returns the outcome plus the
+    /// full message history (excluding the system prompt, which is
+    /// rebuilt fresh on every run), the steps, and the run's budget
+    /// totals. History and steps are returned even when the run fails,
+    /// so the caller can persist partial progress instead of losing the
+    /// conversation to a budget error.
+    ///
+    /// Budgets are per run: a resumed run gets a fresh step/time/token
+    /// budget; the session keeps the cumulative totals for reporting.
+    pub async fn run_resuming(
+        &self,
+        task: &str,
+        prior_messages: Vec<ChatMessage>,
+        prior_steps: Vec<AgentStep>,
+    ) -> (
+        Result<AgentOutcome, ReActError>,
+        Vec<ChatMessage>,
+        Vec<AgentStep>,
+        RunTotals,
+    ) {
         if task.trim().is_empty() || task.len() > MAX_TASK_BYTES {
-            return Err(ReActError::InvalidTask);
+            return (
+                Err(ReActError::InvalidTask),
+                prior_messages,
+                prior_steps,
+                RunTotals::default(),
+            );
         }
         // The task itself is redacted before it enters model context, so
         // a pasted credential can never reach the provider.
@@ -290,27 +333,31 @@ where
         let metadata = RunMetadata::for_task(&task, &self.config.model_name);
         let mut tracker = BudgetTracker::new(self.config.budgets.clone());
 
-        let mut messages = vec![
-            ChatMessage::system(system_prompt(&self.config)),
-            ChatMessage::user(task),
-        ];
+        let mut messages = vec![ChatMessage::system(system_prompt(&self.config))];
+        messages.extend(prior_messages);
+        messages.push(ChatMessage::user(task));
         let mut executions = 0;
         let mut last_execution: Option<ExecutionResult> = None;
-        let mut steps: Vec<AgentStep> = Vec::new();
+        let mut steps: Vec<AgentStep> = prior_steps;
 
-        loop {
+        let result: Result<AgentOutcome, ReActError> = loop {
             if let Some(kind) = tracker.exhausted_non_step() {
-                return Err(ReActError::BudgetExhausted { kind });
+                break Err(ReActError::BudgetExhausted { kind });
             }
-            let response = self.model.complete(&messages).await?;
+            let response = match self.model.complete(&messages).await {
+                Ok(response) => response,
+                Err(error) => break Err(error.into()),
+            };
             if let Some(kind) = tracker.record_model_call(response.content.len()) {
-                return Err(ReActError::BudgetExhausted { kind });
+                break Err(ReActError::BudgetExhausted { kind });
             }
             if response.role != ChatRole::Assistant || response.content.len() > MAX_ACTION_BYTES {
-                return Err(ReActError::InvalidAction);
+                break Err(ReActError::InvalidAction);
             }
-            let action: ReActAction =
-                serde_json::from_str(&response.content).map_err(|_| ReActError::InvalidAction)?;
+            let action: ReActAction = match serde_json::from_str(&response.content) {
+                Ok(action) => action,
+                Err(_) => break Err(ReActError::InvalidAction),
+            };
             messages.push(response);
 
             match action {
@@ -320,11 +367,11 @@ where
                         last_execution.as_ref().map(|result| result.stdout.as_str()),
                     );
                     let partial = steps.iter().any(|step| !step.success) || tracker.repairs() > 0;
-                    return Ok(AgentOutcome {
+                    break Ok(AgentOutcome {
                         answer,
                         iterations: executions,
                         last_execution,
-                        steps,
+                        steps: steps.clone(),
                         repairs: tracker.repairs(),
                         model_calls: tracker.model_calls(),
                         tokens_estimated: tracker.tokens_estimated(),
@@ -334,16 +381,15 @@ where
                         final_approval: None,
                     });
                 }
-                ReActAction::Final { .. } => return Err(ReActError::InvalidAction),
+                ReActAction::Final { .. } => break Err(ReActError::InvalidAction),
                 ReActAction::Execute { language, code } => {
                     // Tool allowlist: only the sandbox execution tool may
                     // be dispatched from a model action.
-                    self.config
-                        .allowlist
-                        .check("execute_code")
-                        .map_err(|denied| ReActError::ToolDenied { tool: denied.tool })?;
+                    if let Err(denied) = self.config.allowlist.check("execute_code") {
+                        break Err(ReActError::ToolDenied { tool: denied.tool });
+                    }
                     if executions >= self.config.max_iterations() || code.is_empty() {
-                        return if executions >= self.config.max_iterations() {
+                        break if executions >= self.config.max_iterations() {
                             Err(ReActError::IterationLimitExceeded {
                                 max_iterations: self.config.max_iterations(),
                             })
@@ -352,18 +398,18 @@ where
                         };
                     }
                     if code.len() > MAX_ACTION_BYTES {
-                        return Err(ReActError::InvalidAction);
+                        break Err(ReActError::InvalidAction);
                     }
                     // Repair accounting: an execution that follows a
                     // failed one spends the repair budget.
                     if steps.last().is_some_and(|step| !step.success) {
                         if let Some(kind) = tracker.record_repair() {
                             if kind == BudgetKind::Repairs {
-                                return Err(ReActError::RepairBudgetExhausted {
+                                break Err(ReActError::RepairBudgetExhausted {
                                     attempts: tracker.repairs(),
                                 });
                             }
-                            return Err(ReActError::BudgetExhausted { kind });
+                            break Err(ReActError::BudgetExhausted { kind });
                         }
                     }
 
@@ -378,8 +424,13 @@ where
                         network: NetworkPolicy::Deny,
                         artifacts: Vec::new(),
                     };
-                    request.validate()?;
-                    let result = self.tool.execute(request).await?;
+                    if let Err(error) = request.validate() {
+                        break Err(error.into());
+                    }
+                    let result = match self.tool.execute(request).await {
+                        Ok(result) => result,
+                        Err(error) => break Err(error.into()),
+                    };
                     tracker.record_execution();
                     let success = result.exit_code == Some(0) && !result.timed_out;
 
@@ -421,7 +472,7 @@ where
                     if let Some(kind) = tracker.record_feedback(feedback_text.len()) {
                         // The feedback was computed but the budget is gone:
                         // end terminally instead of spending another call.
-                        return Err(ReActError::BudgetExhausted { kind });
+                        break Err(ReActError::BudgetExhausted { kind });
                     }
                     messages.push(ChatMessage::user(feedback_text));
                     steps.push(AgentStep {
@@ -437,7 +488,16 @@ where
                     executions += 1;
                 }
             }
-        }
+        };
+        let totals = RunTotals {
+            model_calls: tracker.model_calls(),
+            tokens_estimated: tracker.tokens_estimated(),
+            repairs: tracker.repairs(),
+        };
+        // Strip the system prompt before returning history: it is
+        // rebuilt fresh on every run.
+        messages.remove(0);
+        (result, messages, steps, totals)
     }
 }
 

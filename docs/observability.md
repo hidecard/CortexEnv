@@ -58,17 +58,36 @@ Gauges: `cortexenv_queue_depth`, `cortexenv_worker_heartbeat_age_seconds`,
 `cortexenv_cold_start_ms` (process start → router ready; 0 when unset,
 set once by the server binary).
 
-## OpenTelemetry — deliberately not wired
+## OpenTelemetry export (Phase 14 — wired, verified)
 
-`opentelemetry` / `opentelemetry-otlp` were declared in the workspace but
-had zero usages. Wiring OTLP needs `opentelemetry_sdk` plus a gRPC
-transport and a collector endpoint to verify the export against; none of
-those exist in this environment, so the dead dependencies were removed in
-Phase 7. JSON logs + Prometheus cover current observability. To re-add
-OTel: add `opentelemetry_sdk` + `tracing-opentelemetry` + `opentelemetry-
-otlp` (tonic), install a layer in `init_logging()` gated on
-`CORTEXENV_OTLP_ENDPOINT`, and verify spans arrive at a local collector
-before claiming it works.
+Set `CORTEXENV_OTLP_ENDPOINT` to a collector base URL (for example
+`http://127.0.0.1:4318`) and the server exports traces and metrics as
+OTLP/HTTP+JSON; without the variable, export is disabled and JSON
+logs + Prometheus cover observability. Implementation:
+`crates/sandbox-api/src/otel.rs` — `OtelConfig` from the environment
+(`CORTEXENV_OTLP_ENDPOINT`, `CORTEXENV_OTEL_SERVICE_NAME` default
+`cortexenv`, `CORTEXENV_OTEL_METRICS_INTERVAL_SECS` default 60),
+`install_from_env()` installs the tracer/meter providers and the
+`tracing-opentelemetry` layer in `init_logging()`; `OtelMetrics`
+mirrors every `ApiMetrics` counter as an OTLP counter/histogram
+(`cortexenv.api.requests`, `cortexenv.executions.started/completed`,
+`cortexenv.execution.duration_ms`, `cortexenv.audit.events`, …).
+
+Spans: `execute.sync` / `execute.async` / `job.run` (with `job_id`,
+`language`, `principal` attributes) plus the `http_request` span the
+middleware already emitted. The exporter appends the signal paths
+(`/v1/traces`, `/v1/metrics`) to the configured base URL itself.
+
+Verification (Phase 14): unit tests in `otel.rs` include
+`otel_export_reaches_local_stub_collector` — a real in-test OTLP
+receiver asserting span names/attributes, `service.name`, and a
+counter value of 1 — and the live server was smoke-tested against a
+stub collector on `127.0.0.1:4318`: one `POST /v1/execute` produced
+`http_request` + `execute.sync` spans and the `cortexenv.*` metrics
+at the stub. Notes: the OTLP exporter uses the blocking reqwest
+client (the async client deadlocks under the thread-based
+`BatchSpanProcessor` in the current-thread runtime); `shutdown()` is
+called from `main.rs` at exit so the batch processor flushes.
 
 ## Dashboards and alerts
 

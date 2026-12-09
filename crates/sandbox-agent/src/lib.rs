@@ -44,6 +44,9 @@ pub mod tools;
 /// Runtime used by the built-in local execution tool.
 pub use sandbox_runtime::Runtime;
 
+/// Stateful agent sessions: durable conversation + tool state across runs.
+pub mod sessions;
+
 /// Provider-neutral code execution tool.
 #[async_trait]
 pub trait ExecuteCode: Send + Sync {

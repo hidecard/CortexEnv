@@ -13,6 +13,7 @@ sandbox-common = { path = "../sandbox-common" }
 sandbox-core = { path = "../sandbox-core" }
 sandbox-runtime = { path = "../sandbox-runtime" }
 sandbox-api = { path = "../sandbox-api" }
+sandbox-agent = { path = "../sandbox-agent" }
 clap = { version = "4", features = ["derive"] }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"

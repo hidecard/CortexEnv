@@ -5,55 +5,11 @@ mod openai_compatible;
 pub use openai_compatible::OpenAiCompatibleClient;
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// Role of a message in a chat conversation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ChatRole {
-    /// Instruction supplied by the application.
-    System,
-    /// Input supplied by the user or an execution tool.
-    User,
-    /// Text produced by the language model.
-    Assistant,
-}
-
-/// A single text message exchanged with a chat model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ChatMessage {
-    /// Message speaker.
-    pub role: ChatRole,
-    /// Verbatim message text.
-    pub content: String,
-}
-
-impl ChatMessage {
-    /// Construct a system instruction.
-    pub fn system(content: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::System,
-            content: content.into(),
-        }
-    }
-
-    /// Construct a user or tool-result message.
-    pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::User,
-            content: content.into(),
-        }
-    }
-
-    /// Construct an assistant message.
-    pub fn assistant(content: impl Into<String>) -> Self {
-        Self {
-            role: ChatRole::Assistant,
-            content: content.into(),
-        }
-    }
-}
+/// Chat message types, shared with the durable agent-session record
+/// (`sandbox-api::sessions`) via `sandbox-common`.
+pub use sandbox_common::chat::{ChatMessage, ChatRole};
 
 /// Errors returned by a language-model provider.
 ///
@@ -88,22 +44,5 @@ where
 {
     async fn complete(&self, messages: &[ChatMessage]) -> Result<ChatMessage, LlmError> {
         (**self).complete(messages).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn chat_messages_use_openai_compatible_role_names() {
-        let message = ChatMessage::assistant("answer");
-        let encoded = serde_json::to_value(&message).unwrap();
-        assert_eq!(encoded["role"], "assistant");
-        assert_eq!(encoded["content"], "answer");
-        assert_eq!(
-            serde_json::from_value::<ChatMessage>(encoded).unwrap(),
-            message
-        );
     }
 }

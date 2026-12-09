@@ -8,6 +8,8 @@ use std::{fmt, time::Duration};
 use thiserror::Error;
 use uuid::Uuid;
 
+/// Chat messages exchanged with a language model (shared with agent sessions).
+pub mod chat;
 /// Versioned API request/result schemas and stable lifecycle/error contracts.
 pub mod contract;
 

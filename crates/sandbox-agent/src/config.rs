@@ -14,7 +14,7 @@
 //! a result can be traced back to the exact inputs that produced it.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
 use thiserror::Error;
 
@@ -110,7 +110,8 @@ impl ModelConfig {
 }
 
 /// Reproducibility metadata stored with a run. Contains no secrets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Deserializable so sessions can persist it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunMetadata {
     /// SHA-256 hex of the (secret-redacted) task prompt.
     pub prompt_hash: String,

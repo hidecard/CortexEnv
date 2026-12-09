@@ -12,8 +12,14 @@ pub mod auth;
 pub mod durable;
 /// Observability: structured JSON logs and request correlation (Phase 7).
 pub mod observability;
+/// OpenTelemetry OTLP trace/metric export (Phase 14).
+pub mod otel;
+/// Durable daily execution-usage accounting (Phase 14).
+pub mod quota;
 /// Secret redaction for server logs, audit details, and errors (Phase 6).
 pub mod redact;
+/// Stateful agent sessions: durable conversation + tool state (Phase 14).
+pub mod sessions;
 
 use axum::{
     extract::{
@@ -53,6 +59,8 @@ use crate::durable::{
     backup_data_dir, restore_data_dir, JobRecord, JobStore, StoreError, DEFAULT_ARTIFACT_TTL_DAYS,
     DEFAULT_JOB_RETENTION_DAYS, SCHEMA_VERSION,
 };
+use crate::quota::{configured_daily_limit, DurableQuota};
+use crate::sessions::{AgentSession, FileSessionStore, MemorySessionStore, SessionStore};
 use subtle::ConstantTimeEq;
 use tower_governor::{
     governor::GovernorConfigBuilder, key_extractor::GlobalKeyExtractor, GovernorLayer,
@@ -115,6 +123,17 @@ pub struct AppState {
     pub execution_slots: Arc<Semaphore>,
     /// Bounds concurrent executions for each authenticated principal.
     principal_execution_quota: Arc<PrincipalExecutionQuota>,
+    /// Durable daily execution-usage accounting (Phase 14). The
+    /// concurrency quota above stays in memory by design; this is the
+    /// part that survives restarts.
+    pub quota_usage: Arc<DurableQuota>,
+    /// Daily execution limit per principal (0 = unlimited).
+    pub daily_principal_limit: u64,
+    /// Daily execution limit per organization (0 = unlimited).
+    pub daily_org_limit: u64,
+    /// Stateful agent sessions (Phase 14): durable conversation + tool
+    /// state. File-backed when a data directory is configured.
+    pub sessions: Arc<dyn SessionStore>,
     /// Bounds request rate for each authenticated principal.
     principal_request_rate_limiter: Arc<PrincipalRequestRateLimiter>,
     /// Append-only audit log.
@@ -168,6 +187,23 @@ impl AppState {
         self.audit
             .append(actor, org, event, job_id, artifact, detail);
         self.metrics.record_audit_event();
+    }
+
+    /// Enforce the durable daily quota for one submission (Phase 14).
+    /// Anonymous callers (no auth configured) share the `anonymous`
+    /// bucket. A replayed idempotent request must call this only after
+    /// the idempotency lookup, so replays do not consume quota.
+    pub fn check_daily_quota(
+        &self,
+        principal: Option<&Principal>,
+    ) -> Result<(), (StatusCode, String)> {
+        let (id, org) = match principal {
+            Some(principal) => (principal.id.as_str(), principal.org.as_deref()),
+            None => ("anonymous", None),
+        };
+        self.quota_usage
+            .check_and_record(id, org, self.daily_principal_limit, self.daily_org_limit)
+            .map_err(|error| (StatusCode::TOO_MANY_REQUESTS, error.message))
     }
 }
 
@@ -477,10 +513,12 @@ pub struct ApiMetrics {
 impl ApiMetrics {
     fn record_request(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_request();
     }
     fn record_started(&self) {
         self.executions_started_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_started();
     }
     fn record_result(&self, result: &ExecutionResult) {
         self.execution_duration_ms_sum.fetch_add(
@@ -489,6 +527,8 @@ impl ApiMetrics {
         );
         self.execution_duration_ms_count
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global()
+            .record_execution_duration_ms(result.duration_ms.min(u64::MAX as u128) as u64);
         if result.timed_out {
             self.executions_timed_out_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -496,42 +536,53 @@ impl ApiMetrics {
             // `executions_resource_killed_total`).
             self.executions_resource_killed_total
                 .fetch_add(1, Ordering::Relaxed);
+            crate::otel::OtelMetrics::global().record_timed_out();
         } else {
             self.executions_completed_total
                 .fetch_add(1, Ordering::Relaxed);
+            crate::otel::OtelMetrics::global().record_completed();
         }
     }
     fn record_failure(&self) {
         self.executions_failed_total.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_failed();
     }
     fn record_cancelled(&self) {
         self.executions_cancelled_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_cancelled();
     }
     fn record_retried(&self) {
         self.executions_retried_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_retried();
     }
     fn record_isolation_failure(&self) {
         self.executions_isolation_failed_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_isolation_failure();
     }
     fn record_queue_rejected(&self) {
         self.queue_rejected_total.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_queue_rejected();
     }
     fn record_artifact_uploaded(&self) {
         self.artifacts_uploaded_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_artifact_uploaded();
     }
     fn record_artifact_downloaded(&self) {
         self.artifacts_downloaded_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_artifact_downloaded();
     }
     fn record_audit_event(&self) {
         self.audit_events_total.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_audit_event();
     }
     fn record_auth_failure(&self) {
         self.auth_failures_total.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_auth_failure();
     }
     fn record_retention_swept(&self, jobs: u64, artifacts: u64) {
         self.retention_jobs_deleted_total
@@ -542,9 +593,11 @@ impl ApiMetrics {
     fn record_approval_requested(&self) {
         self.approvals_requested_total
             .fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_approval_requested();
     }
     fn record_approval_blocked(&self) {
         self.approvals_blocked_total.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_approval_blocked();
     }
     /// Set the cold-start gauge (milliseconds from process start until
     /// the router is ready). Called once by the binary entrypoint.
@@ -554,6 +607,7 @@ impl ApiMetrics {
     fn record_queue_wait_ms(&self, wait_ms: u64) {
         self.queue_wait_ms_sum.fetch_add(wait_ms, Ordering::Relaxed);
         self.queue_wait_ms_count.fetch_add(1, Ordering::Relaxed);
+        crate::otel::OtelMetrics::global().record_queue_wait_ms(wait_ms);
     }
     fn set_gauges(&self, queue_depth: u64, heartbeat_age_secs: u64, jobs: u64, in_flight: u64) {
         self.queue_depth.store(queue_depth, Ordering::Relaxed);
@@ -838,6 +892,36 @@ fn router_with_options(
         Some(dir) => Arc::new(AuditLog::open(dir)),
         None => Arc::new(AuditLog::new_memory()),
     };
+    // Durable daily usage accounting (Phase 14): file-backed when a
+    // data directory is configured, in-memory otherwise. A corrupt or
+    // missing counter file rebuilds principal counts from the job
+    // store; opening it must not fail the server start for a quota
+    // problem, so a failure here fails closed like the job store.
+    let quota_usage = match &data_dir {
+        Some(dir) => match DurableQuota::open(dir, &jobs) {
+            Ok(quota) => Arc::new(quota),
+            Err(error) => {
+                tracing::error!(%error, data_dir = %dir.display(), "durable quota store failed to open; failing closed");
+                panic!("durable quota store failed to open: {error}");
+            }
+        },
+        None => Arc::new(DurableQuota::new_memory()),
+    };
+    let daily_principal_limit =
+        configured_daily_limit("CORTEXENV_DAILY_EXECUTION_LIMIT_PER_PRINCIPAL");
+    let daily_org_limit = configured_daily_limit("CORTEXENV_DAILY_EXECUTION_LIMIT_PER_ORG");
+    // Stateful agent sessions (Phase 14): file-backed when a data
+    // directory is configured, in-memory otherwise.
+    let sessions: Arc<dyn SessionStore> = match &data_dir {
+        Some(dir) => match FileSessionStore::open(dir) {
+            Ok(store) => Arc::new(store),
+            Err(error) => {
+                tracing::error!(%error, data_dir = %dir.display(), "session store failed to open; failing closed");
+                panic!("session store failed to open: {error}");
+            }
+        },
+        None => Arc::new(MemorySessionStore::new()),
+    };
     let principals: Arc<Vec<(String, Principal)>> =
         match std::env::var("CORTEXENV_PRINCIPALS_FILE").ok() {
             Some(path) => match load_principals_file(std::path::Path::new(&path)) {
@@ -870,6 +954,10 @@ fn router_with_options(
             max_executions_per_principal,
             configured_max_executions_per_org(),
         )),
+        quota_usage,
+        daily_principal_limit,
+        daily_org_limit,
+        sessions,
         principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
             principal_request_rate,
             DEFAULT_MAX_PRINCIPAL_BUCKETS,
@@ -920,6 +1008,7 @@ fn router_with_options(
     let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics))
+        .route("/v1/quota", get(get_quota))
         .route("/v1/execute", post(execute))
         .route("/v1/execute/async", post(execute_async))
         .route("/v1/executions", get(list_executions))
@@ -933,6 +1022,14 @@ fn router_with_options(
         .route("/v1/approvals/:id", get(get_approval))
         .route("/v1/approvals/:id/approve", post(approve_approval))
         .route("/v1/approvals/:id/deny", post(deny_approval))
+        .route(
+            "/v1/agent/sessions",
+            post(create_agent_session).get(list_agent_sessions),
+        )
+        .route(
+            "/v1/agent/sessions/:id",
+            get(get_agent_session).delete(delete_agent_session),
+        )
         .route("/v1/stream", get(stream))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BYTES))
         // Trace middleware runs inside the request-id layers (earlier
@@ -1046,6 +1143,15 @@ impl Drop for InFlightGuard {
 /// retry (isolation/internal errors only, up to `max_attempts`), and
 /// cancellation via the inner task's abort handle.
 async fn run_job(state: Arc<AppState>, id: Uuid) {
+    // OTel: exported when CORTEXENV_OTLP_ENDPOINT is set (see otel.rs).
+    // The span covers queue-to-terminal lifecycle; `owner` is filled in
+    // once the record is loaded below.
+    let job_span = tracing::info_span!(
+        "job.run",
+        job_id = %id,
+        owner = tracing::field::Empty,
+    );
+    let _job_span_guard = job_span.enter();
     let _guard = InFlightGuard::new(&state);
     // The principal permit is held from submit until the job finishes.
     let _principal_permit = state.held_permits.remove(&id).map(|(_, permit)| permit);
@@ -1057,6 +1163,7 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
     let Some(record) = state.jobs.get(&id) else {
         return;
     };
+    job_span.record("owner", record.owner.as_deref().unwrap_or("anonymous"));
     if record.state != JobState::Queued {
         return;
     }
@@ -1400,12 +1507,128 @@ async fn metrics(
     )
         .into_response()
 }
+
+/// Today's durable execution usage for the caller (Phase 14).
+/// Anonymous callers (no auth configured) see the `anonymous` bucket.
+/// Limits are `0` when unlimited.
+async fn get_quota(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Json<serde_json::Value> {
+    let (id, org) = match principal.as_ref() {
+        Some(principal) => (principal.id.clone(), principal.org.clone()),
+        None => ("anonymous".to_string(), None),
+    };
+    let (executions_today, executions_today_org) =
+        state.quota_usage.counts_today(&id, org.as_deref());
+    Json(serde_json::json!({
+        "principal": id,
+        "org": org,
+        "executions_today": executions_today,
+        "executions_today_org": executions_today_org,
+        "daily_limit_per_principal": state.daily_principal_limit,
+        "daily_limit_per_org": state.daily_org_limit,
+    }))
+}
+
+/// Create an agent session (Phase 14). The session starts empty; runs
+/// happen through the agent API or the CLI (`cortexenv agent session
+/// run`) — there is deliberately no HTTP run endpoint in this round
+/// (see `sessions.rs`).
+async fn create_agent_session(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(payload): Json<Value>,
+) -> Result<(StatusCode, Json<AgentSession>), (StatusCode, String)> {
+    let title = payload
+        .get("title")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .to_string();
+    let owner = principal.as_ref().map(|principal| principal.id.clone());
+    let session = AgentSession::new(owner, title);
+    state
+        .sessions
+        .create(session.clone())
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// List agent sessions, owner-scoped (Phase 14). Operators see every
+/// session; other principals see only their own. In open mode (no auth
+/// configured) everything is visible.
+async fn list_agent_sessions(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Json<Vec<AgentSession>> {
+    let owner = match principal.as_ref() {
+        Some(principal) if principal.has_role(Role::Operator) => None,
+        Some(principal) => Some(principal.id.clone()),
+        None => None,
+    };
+    Json(state.sessions.list_for_owner(owner.as_deref()))
+}
+
+/// Get one agent session (Phase 14). A principal that may not see the
+/// session gets 404, not 403, so existence does not leak across tenants.
+async fn get_agent_session(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<Json<AgentSession>, (StatusCode, String)> {
+    let session = state
+        .sessions
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    let visible = principal
+        .as_ref()
+        .map(|principal| principal.can_see(session.owner.as_deref()))
+        .unwrap_or(true);
+    if !visible {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    }
+    Ok(Json(session))
+}
+
+/// Delete one agent session (Phase 14). Same visibility rule as get.
+async fn delete_agent_session(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    let session = state
+        .sessions
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    let visible = principal
+        .as_ref()
+        .map(|principal| principal.can_see(session.owner.as_deref()))
+        .unwrap_or(true);
+    if !visible {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    }
+    state.sessions.delete(&id);
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn execute(
     State(state): State<AppState>,
     Extension(principal): Extension<Option<Principal>>,
     Json(payload): Json<Value>,
 ) -> Result<Json<ExecutionResult>, (StatusCode, String)> {
     let request = parse_execution_request(payload)?;
+    // OTel: exported when CORTEXENV_OTLP_ENDPOINT is set (see otel.rs);
+    // otherwise this span only feeds the JSON logs. `enter()` (not
+    // `entered()`) keeps the handler future `Send` for axum, matching
+    // the `trace_requests` middleware.
+    let execute_span = tracing::info_span!(
+        "execute.sync",
+        job_id = %request.id,
+        language = %request.language,
+        principal = principal.as_ref().map(|p| p.id.as_str()).unwrap_or("anonymous"),
+    );
+    let _execute_span_guard = execute_span.enter();
+    state.check_daily_quota(principal.as_ref())?;
     let _principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
     let _permit = acquire_execution_slot(&state)?;
     state.metrics.record_started();
@@ -1490,6 +1713,15 @@ async fn execute_async(
     request
         .validate()
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    // OTel: exported when CORTEXENV_OTLP_ENDPOINT is set (see otel.rs).
+    // `enter()` (not `entered()`) keeps the handler future `Send`.
+    let execute_span = tracing::info_span!(
+        "execute.async",
+        job_id = %request.id,
+        language = %request.language,
+        principal = principal.as_ref().map(|p| p.id.as_str()).unwrap_or("anonymous"),
+    );
+    let _execute_span_guard = execute_span.enter();
     if state.queue_closed.load(Ordering::Relaxed) {
         return Err((
             StatusCode::SERVICE_UNAVAILABLE,
@@ -1513,6 +1745,10 @@ async fn execute_async(
             ));
         }
     }
+    // Durable daily quota (Phase 14). Checked after the idempotency
+    // lookup so a replayed key returns the same job without consuming
+    // another unit of quota.
+    state.check_daily_quota(principal.as_ref())?;
     let principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
     let id = request.id;
     let record = JobRecord::new_queued(id, owner.clone(), request.clone(), idempotency_key.clone());
@@ -2502,6 +2738,10 @@ mod tests {
             metrics: Arc::new(ApiMetrics::default()),
             execution_slots: Arc::new(Semaphore::new(1)),
             principal_execution_quota: Arc::new(PrincipalExecutionQuota::new(1)),
+            quota_usage: Arc::new(DurableQuota::new_memory()),
+            daily_principal_limit: 0,
+            daily_org_limit: 0,
+            sessions: Arc::new(MemorySessionStore::new()),
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
                 PrincipalRequestRateConfig {
                     requests_per_second: 10,
@@ -2521,6 +2761,66 @@ mod tests {
         let error = acquire_execution_slot(&state).unwrap_err();
         assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(error.1, "execution capacity is full");
+    }
+
+    #[tokio::test]
+    async fn durable_daily_quota_limits_sync_executions_and_reports_usage() {
+        // Direct-state test (no env mutation): limit 1 per principal.
+        let (_job_tx, _job_rx) = mpsc::channel::<Uuid>(8);
+        let state = AppState {
+            runtime: Arc::new(Runtime::default()),
+            jobs: Arc::new(JobStore::new_memory(10)),
+            job_tx: _job_tx,
+            queue_depth: Arc::new(AtomicUsize::new(0)),
+            queue_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            running: Arc::new(DashMap::new()),
+            held_permits: Arc::new(DashMap::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            api_key: None,
+            jwt_secret: None,
+            metrics: Arc::new(ApiMetrics::default()),
+            execution_slots: Arc::new(Semaphore::new(4)),
+            principal_execution_quota: Arc::new(PrincipalExecutionQuota::new(10)),
+            quota_usage: Arc::new(DurableQuota::new_memory()),
+            daily_principal_limit: 1,
+            daily_org_limit: 0,
+            sessions: Arc::new(MemorySessionStore::new()),
+            principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
+                PrincipalRequestRateConfig {
+                    requests_per_second: 100,
+                    burst: 100,
+                },
+                10,
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+            )),
+            audit: Arc::new(AuditLog::new_memory()),
+            approvals: Arc::new(ApprovalStore::new()),
+            require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            principals: Arc::new(Vec::new()),
+            seen_principals: Arc::new(dashmap::DashSet::new()),
+        };
+        let first = execute(
+            State(state.clone()),
+            Extension(None),
+            Json(python_body("print('quota-one')")),
+        )
+        .await;
+        assert!(first.is_ok(), "first execution within the limit must run");
+        let second = execute(
+            State(state.clone()),
+            Extension(None),
+            Json(python_body("print('quota-two')")),
+        )
+        .await;
+        let error = second.expect_err("second execution must exceed the daily limit");
+        assert_eq!(error.0, StatusCode::TOO_MANY_REQUESTS);
+        assert!(error.1.contains("daily execution quota exceeded"));
+        let usage = get_quota(State(state), Extension(None)).await;
+        assert_eq!(usage.0["principal"], "anonymous");
+        assert_eq!(usage.0["executions_today"], 1);
+        assert_eq!(usage.0["daily_limit_per_principal"], 1);
     }
 
     #[test]
@@ -3207,6 +3507,169 @@ mod tests {
         assert!(events.iter().all(|event| event["hash"].is_string()));
     }
 
+    async fn session_request(
+        app: Router,
+        method: &str,
+        uri: String,
+        token: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let request = match body {
+            Some(body) => request
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+            None => request.body(Body::empty()).unwrap(),
+        };
+        let response = app.oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let value =
+            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_crud_round_trip() {
+        let app = router(Arc::new(Runtime::default()));
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            None,
+            Some(serde_json::json!({"title": "Sales chat"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().expect("session id").to_string();
+        assert_eq!(created["title"], "Sales chat");
+        assert_eq!(created["status"], "active");
+        assert_eq!(created["messages"].as_array().unwrap().len(), 0);
+
+        let (status, fetched) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["id"], id);
+
+        let (status, list) = session_request(
+            app.clone(),
+            "GET",
+            "/v1/agent/sessions".to_string(),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|session| session["id"] == id));
+
+        let (status, _) = session_request(
+            app.clone(),
+            "DELETE",
+            format!("/v1/agent/sessions/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        let (status, _) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn agent_sessions_are_owner_scoped_between_jwt_principals() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let bob = mint_jwt("bob", &[], secret);
+        let carol = mint_jwt("carol", &["operator"], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            Some(&alice),
+            Some(serde_json::json!({"title": "Alice chat"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+        assert_eq!(created["owner"], "jwt:alice");
+
+        // Bob cannot see Alice's session (404, not 403: no existence leak).
+        let (status, _) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            Some(&bob),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, list) = session_request(
+            app.clone(),
+            "GET",
+            "/v1/agent/sessions".to_string(),
+            Some(&bob),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(list.as_array().unwrap().is_empty());
+        let (status, _) = session_request(
+            app.clone(),
+            "DELETE",
+            format!("/v1/agent/sessions/{id}"),
+            Some(&bob),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        // Carol (operator) can see and delete it.
+        let (status, fetched) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            Some(&carol),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["id"], id);
+        let (status, _) = session_request(
+            app.clone(),
+            "DELETE",
+            format!("/v1/agent/sessions/{id}"),
+            Some(&carol),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+
     #[tokio::test]
     async fn async_execution_quota_is_per_jwt_subject_and_releases_on_completion() {
         #[derive(Serialize)]
@@ -3646,6 +4109,10 @@ mod tests {
             metrics: Arc::new(ApiMetrics::default()),
             execution_slots: Arc::new(Semaphore::new(1)),
             principal_execution_quota: Arc::new(PrincipalExecutionQuota::new(10)),
+            quota_usage: Arc::new(DurableQuota::new_memory()),
+            daily_principal_limit: 0,
+            daily_org_limit: 0,
+            sessions: Arc::new(MemorySessionStore::new()),
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
                 PrincipalRequestRateConfig {
                     requests_per_second: 100,

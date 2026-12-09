@@ -55,10 +55,15 @@ anyhow = "1"
 # Observability
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-# NOTE (Phase 7): opentelemetry / opentelemetry-otlp were removed — they
-# were declared but never used, and wiring OTLP needs opentelemetry_sdk
-# plus a gRPC transport with a collector to verify against. JSON logs +
-# Prometheus /metrics cover observability until a collector exists.
+# Phase 14: OpenTelemetry is wired for real now (see
+# crates/sandbox-api/src/otel.rs and docs/observability.md) — OTLP/HTTP
+# export gated on CORTEXENV_OTLP_ENDPOINT, verified against a local
+# stub collector in tests. Phase 7 removed the earlier dead deps; these
+# are used, not declared-and-forgotten.
+opentelemetry = "0.33"
+opentelemetry_sdk = { version = "0.33", features = ["trace", "metrics"] }
+opentelemetry-otlp = { version = "0.33", features = ["http-json", "reqwest-blocking-client", "trace", "metrics"] }
+tracing-opentelemetry = "0.34"
 metrics = "0.23"
 metrics-exporter-prometheus = "0.16"
 

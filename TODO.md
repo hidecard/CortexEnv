@@ -229,7 +229,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [ ] JWT/OIDC ကို pilot မတိုင်မီ ထည့်ရန် (partial: HS256 JWT done in Phase 6; OIDC not done)
 - [x] User, developer, operator, administrator roles သတ်မှတ်ရန် (Phase 6: hierarchical roles in `auth.rs`)
 - [x] Role-based authorization ထည့်ရန် (Phase 6: metrics Operator+, upload Developer+, audit read Administrator, delete-any Administrator)
-- [ ] Per-user/project/organization quota ထည့်ရန် (partial: per-user + per-org quota done in Phase 6; per-project not done — no project model)
+- [ ] Per-user/project/organization quota ထည့်ရန် (partial: per-user + per-org quota done in Phase 6; daily execution quota made durable in Phase 14 — file-backed per-day counters under `<data-dir>/quota/usage.json`, rebuilt from the job store, `GET /v1/quota`; per-project not done — no project model; still single-node only)
 - [ ] Distributed rate limit လိုအပ်ချက် သတ်မှတ်ရန် (in-memory per-principal rate limiter only; no distributed store/requirement yet)
 - [x] Job, workspace, file, artifact ownership checks ထည့်ရန် (Phase 6: `job_visible_to` owner-or-Operator+ checks on get/list/cancel/delete/upload/download/stream)
 - [x] Audit event schema သတ်မှတ်ရန် (Phase 6: hash-chained JSONL schema in `audit.rs`)
@@ -250,7 +250,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ### Goal Production pilot ကို စောင့်ကြည့်၊ ပြန်လည်ပြုပြင်၊ incident ဖြေရှင်းနိုင်ရန်။
 - [x] Structured JSON logs ထည့်ရန် — `sandbox_api::observability::init_logging` (JSON via tracing-subscriber, `CORTEXENV_LOG`/`RUST_LOG`, default `info`); Phase 7.
 - [x] Request, execution, job, tenant, trace correlation ID ထည့်ရန် — `x-request-id` on every response, `http_request` span + `http_response` log line per request, execution/job ids join logs, metrics, and audit; Phase 7.
-- [ ] OpenTelemetry traces ထည့်ရန်
+- [x] OpenTelemetry traces ထည့်ရန် — Phase 14: real OTLP/HTTP+JSON export (`crates/sandbox-api/src/otel.rs`, `CORTEXENV_OTLP_ENDPOINT`, spans `execute.sync`/`execute.async`/`job.run` + `http_request`, OTLP counters/histograms mirroring `ApiMetrics`); verified against a local stub collector in tests and a live server smoke test.
 - [x] Metrics ထည့်ရန် — see sub-items; Phase 7 added artifact upload/download, audit-event, auth-failure, resource-kill, retention, and cold-start counters; Phase 7.
 - [x] Queue latency — `cortexenv_queue_wait_ms_sum/count` + `cortexenv_queue_depth`; Phase 5/7.
 - [x] Cold start — `cortexenv_cold_start_ms` gauge, set by the server binary (process start to router ready); Phase 7.
@@ -329,6 +329,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Data-analysis correctness sample suite ထည့်ရန် — `sandbox-agent/src/correctness.rs`: 5 known-answer CSV tasks run through the agent path (Phase 9)
 - [x] Hallucinated result warning ထည့်ရန် — `AnalysisVerdict`: claimed numbers checked against values recomputed from execution stdout (Phase 9)
 - [x] User approval မရှိဘဲ result ကို final အဖြစ် မတင်ရန် — `AgentOutcome::is_final()` false until `approve_final(approval_id)`; web UI shows Draft until approved (Phase 9)
+- [x] Stateful agent sessions ထည့်ရန် — Phase 14: ReAct conversation/tool state persists across runs (`sandbox-agent/src/sessions.rs` + `sandbox-api/src/sessions.rs`, file-backed `sessions/<uuid>.json`, `POST/GET /v1/agent/sessions`, `GET/DELETE /v1/agent/sessions/:id`, CLI `cortexenv agent session ...`); no HTTP run endpoint yet (package cycle — see `docs/agent-sessions.md`).
 
 ### Exit gate
 
@@ -395,8 +396,8 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Python SDK — Phase 13: `sdks/python/`, stdlib-only, 31 tests (30 pass, 1 skipped live smoke)
 - [x] TypeScript SDK — Phase 13: `sdks/typescript/`, zero runtime deps, 31 tests passing + tsc clean
 - [x] MCP server — Phase 13: `crates/sandbox-mcp/`, stdio, 13 tools, 16 unit + 1 integration tests passing
-- [ ] VS Code extension
-- [ ] Jupyter integration
+- [x] VS Code extension — Phase 14: `extensions/vscode/` (0.1.0, run file/selection sync+async, recent executions, agent session create/list/show, status bar; `tsc` clean, client smoke test 10/10 vs stub API)
+- [x] Jupyter integration — Phase 14: `integrations/jupyter/` (0.1.0, ipykernel `CortexEnvKernel`, cells via `POST /v1/execute`, kernelspec; 7 tests incl. 2 real-kernel end-to-end via jupyter_client + live cell against the real server; stateless cells — see README)
 - [ ] GitHub Actions/GitLab CI
 - [ ] n8n/Airflow/Temporal integrations
 

@@ -5,3 +5,7 @@
 /pilot.env
 /config/principals.json
 /pilot-data/feedback.jsonl
+/extensions/vscode/node_modules
+/extensions/vscode/out
+__pycache__/
+*.pyc

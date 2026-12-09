@@ -1,0 +1,1 @@
+{"argv":["python","-m","cortexenv_kernel","-f","{connection_file}"],"display_name":"CortexEnv","env":{"CORTEXENV_BASE_URL":"http://127.0.0.1:8080"},"language":"python","metadata":{"debugger":false}}

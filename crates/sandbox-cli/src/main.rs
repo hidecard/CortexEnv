@@ -1,11 +1,16 @@
 //! Local CLI for smoke-testing execution and managing durable job data.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use sandbox_agent::{
+    config::ModelConfig, llm::OpenAiCompatibleClient, react::ReActAgent, sessions::run_in_session,
+    RuntimeTool,
+};
 use sandbox_api::audit::AuditLog;
 use sandbox_api::durable::{backup_data_dir, restore_data_dir, JobStore};
+use sandbox_api::sessions::{AgentSession, FileSessionStore, SessionStore};
 use sandbox_common::{ExecutionRequest, Language, NetworkPolicy, ResourceLimits};
 use sandbox_runtime::Runtime;
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -76,6 +81,63 @@ enum Commands {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Stateful agent sessions (Phase 14): create, list, show, run, delete.
+    Agent {
+        #[command(subcommand)]
+        command: AgentCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum AgentCommands {
+    /// Create a session in a data directory.
+    SessionCreate {
+        /// Data directory holding the session store.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Session title.
+        #[arg(long, default_value = "Untitled session")]
+        title: String,
+    },
+    /// List sessions in a data directory (newest first).
+    SessionList {
+        /// Data directory holding the session store.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Maximum sessions to show.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
+    /// Show one session (history, steps, totals) as JSON.
+    SessionShow {
+        /// Data directory holding the session store.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Session id.
+        session: String,
+    },
+    /// Run a task in a session, resuming its conversation. The LLM comes
+    /// from the environment only (CORTEXENV_LLM_BASE_URL,
+    /// CORTEXENV_LLM_API_KEY, CORTEXENV_LLM_MODEL); without it the
+    /// command fails closed.
+    SessionRun {
+        /// Data directory holding the session store.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Session id.
+        session: String,
+        /// Task for this run.
+        #[arg(long)]
+        task: String,
+    },
+    /// Delete a session.
+    SessionDelete {
+        /// Data directory holding the session store.
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Session id.
+        session: String,
+    },
 }
 
 #[tokio::main]
@@ -133,11 +195,110 @@ async fn main() -> Result<()> {
                 anyhow::bail!("audit chain FAILED in {}", data_dir.display())
             }
         }
+        Some(Commands::Agent { command }) => agent_command(command).await,
         None => {
             let file = args.file.context("a WASM file is required (see --help)")?;
             run_wasm(file, args.timeout_ms).await
         }
     }
+}
+
+/// Agent session subcommands (Phase 14).
+async fn agent_command(command: AgentCommands) -> Result<()> {
+    match command {
+        AgentCommands::SessionCreate { data_dir, title } => {
+            let store = FileSessionStore::open(&data_dir)
+                .with_context(|| "could not open session store")?;
+            let session = AgentSession::new(None, title);
+            let id = session.id;
+            store
+                .create(session)
+                .with_context(|| "could not create session")?;
+            println!("{id}");
+            Ok(())
+        }
+        AgentCommands::SessionList { data_dir, limit } => {
+            let store = FileSessionStore::open(&data_dir)
+                .with_context(|| "could not open session store")?;
+            for session in store.list_for_owner(None).into_iter().take(limit) {
+                println!(
+                    "{} {:?} {:?} messages={} steps={} updated={}",
+                    session.id,
+                    session.status,
+                    session.title,
+                    session.messages.len(),
+                    session.steps.len(),
+                    session.updated_at,
+                );
+            }
+            Ok(())
+        }
+        AgentCommands::SessionShow { data_dir, session } => {
+            let store = FileSessionStore::open(&data_dir)
+                .with_context(|| "could not open session store")?;
+            let id = parse_session_id(&session)?;
+            let session = store
+                .get(&id)
+                .with_context(|| format!("session {id} not found"))?;
+            println!("{}", serde_json::to_string_pretty(&session)?);
+            Ok(())
+        }
+        AgentCommands::SessionRun {
+            data_dir,
+            session,
+            task,
+        } => {
+            let store = FileSessionStore::open(&data_dir)
+                .with_context(|| "could not open session store")?;
+            let id = parse_session_id(&session)?;
+            if store.get(&id).is_none() {
+                anyhow::bail!("session {id} not found");
+            }
+            // The LLM is configured from the environment only; a missing
+            // key or endpoint fails closed here, never with a default.
+            let config = ModelConfig::from_env()
+                .with_context(|| "agent LLM is not configured (CORTEXENV_LLM_*)")?;
+            let model = OpenAiCompatibleClient::from_config(&config)
+                .with_context(|| "agent LLM client could not be built")?;
+            let agent = ReActAgent::new(
+                model,
+                RuntimeTool::new(Arc::new(Runtime::default())),
+                sandbox_agent::react::ReActConfig::default(),
+            );
+            let outcome = run_in_session(&agent, &store, id, &task).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "answer": outcome.answer,
+                    "iterations": outcome.iterations,
+                    "repairs": outcome.repairs,
+                    "model_calls": outcome.model_calls,
+                    "tokens_estimated": outcome.tokens_estimated,
+                    "partial": outcome.partial,
+                    "verdict_verified": outcome.verdict.verified,
+                    "verdict_warnings": outcome.verdict.warnings.len(),
+                    "requires_user_approval": outcome.verdict.requires_user_approval,
+                    "is_final": outcome.is_final(),
+                }))?
+            );
+            Ok(())
+        }
+        AgentCommands::SessionDelete { data_dir, session } => {
+            let store = FileSessionStore::open(&data_dir)
+                .with_context(|| "could not open session store")?;
+            let id = parse_session_id(&session)?;
+            if store.delete(&id) {
+                println!("deleted {id}");
+                Ok(())
+            } else {
+                anyhow::bail!("session {id} not found")
+            }
+        }
+    }
+}
+
+fn parse_session_id(raw: &str) -> Result<uuid::Uuid> {
+    uuid::Uuid::parse_str(raw).with_context(|| format!("invalid session id `{raw}`"))
 }
 
 async fn run_wasm(file: PathBuf, timeout_ms: u64) -> Result<()> {

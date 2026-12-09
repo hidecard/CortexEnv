@@ -85,6 +85,77 @@ paths:
               schema: { $ref: '#/components/schemas/ExecutionResultV1' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /v1/quota:
+    get:
+      operationId: getQuota
+      summary: Read today's durable execution usage and limits for the caller (Phase 14)
+      responses:
+        '200':
+          description: Today's counts; limits are 0 when unlimited.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/QuotaStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/agent/sessions:
+    post:
+      operationId: createAgentSession
+      summary: Create an empty agent session (Phase 14)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title: { type: string }
+      responses:
+        '201':
+          description: Created session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    get:
+      operationId: listAgentSessions
+      summary: List sessions visible to the caller (Phase 14)
+      responses:
+        '200':
+          description: Owner-scoped session list.
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: '#/components/schemas/AgentSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/agent/sessions/{id}:
+    get:
+      operationId: getAgentSession
+      summary: Read one agent session (Phase 14)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Session with messages and steps.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+    delete:
+      operationId: deleteAgentSession
+      summary: Delete one agent session (Phase 14)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted. }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
   /v1/stream:
     get:
       operationId: streamExecution
@@ -135,6 +206,45 @@ components:
       description: No execution slot is available.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
   schemas:
+    QuotaStatus:
+      type: object
+      description: Today's durable execution usage for the caller (Phase 14).
+      required: [principal, executions_today, executions_today_org, daily_limit_per_principal, daily_limit_per_org]
+      properties:
+        principal: { type: string }
+        org: { type: [string, 'null'] }
+        executions_today: { type: integer, minimum: 0 }
+        executions_today_org: { type: integer, minimum: 0 }
+        daily_limit_per_principal: { type: integer, minimum: 0, description: '0 means unlimited.' }
+        daily_limit_per_org: { type: integer, minimum: 0, description: '0 means unlimited.' }
+    AgentSession:
+      type: object
+      description: Stateful ReAct agent session (Phase 14). Runs happen through the agent API or CLI; there is no HTTP run endpoint yet.
+      required: [id, title, status, messages, steps, executions_total, model_calls_total, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        owner: { type: [string, 'null'] }
+        title: { type: string }
+        status: { type: string, enum: [active, completed, failed] }
+        messages:
+          type: array
+          items:
+            type: object
+            required: [role, content]
+            properties:
+              role: { type: string, enum: [system, user, assistant, tool] }
+              content: { type: string }
+        steps:
+          type: array
+          description: Tool steps, in order, across all runs in this session.
+          items: { type: object }
+        executions_total: { type: integer, minimum: 0 }
+        model_calls_total: { type: integer, minimum: 0 }
+        tokens_total: { type: integer, minimum: 0 }
+        last_answer: { type: [string, 'null'] }
+        last_metadata: { type: ['object', 'null'] }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     ExecutionRequestV1:
       type: object
       required: [schema_version, id, runtime, code, resources, network, target]

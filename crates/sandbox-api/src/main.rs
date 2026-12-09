@@ -27,6 +27,8 @@ async fn main() -> Result<()> {
         .unwrap_or(30);
     let drained = state.shutdown(Duration::from_secs(grace)).await;
     tracing::info!(drained, "CortexEnv API server shut down");
+    // Flush pending OTel spans/metrics before the process exits.
+    sandbox_api::otel::shutdown();
     Ok(())
 }
 async fn shutdown_signal() {

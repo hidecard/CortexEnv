@@ -3,14 +3,12 @@
 //!
 //! Logging is JSON on stdout via `tracing-subscriber` so an operator can
 //! grep one line per event and join it to a request with `request_id`.
-//! OpenTelemetry is deliberately **not** wired: the `opentelemetry` /
-//! `opentelemetry-otlp` workspace dependencies were dead (zero usages) and
-//! wiring OTLP would pull in `opentelemetry_sdk` + a gRPC transport with no
-//! collector available in this environment to verify against. They were
-//! removed from the workspace (see `docs/observability.md`); re-add them
-//! when a collector endpoint exists and the export can be tested
-//! end-to-end. Until then, JSON logs plus the Prometheus `/metrics`
-//! endpoint are the observability story.
+//! OpenTelemetry export is wired in [`crate::otel`] (Phase 14): when
+//! `CORTEXENV_OTLP_ENDPOINT` is set, `init_logging` installs the
+//! `tracing-opentelemetry` layer alongside the JSON layer and the OTLP
+//! metric reader exports the mirrored counters; without an endpoint,
+//! JSON logs plus the Prometheus `/metrics` endpoint are the
+//! observability story.
 
 use axum::{
     http::{Request, StatusCode},
@@ -26,9 +24,14 @@ static LOGGING_INSTALLED: AtomicBool = AtomicBool::new(false);
 /// Install the global structured-JSON log subscriber.
 ///
 /// Filter comes from `CORTEXENV_LOG`, falling back to `RUST_LOG`, falling
-/// back to `info`. Returns `true` when this call installed the subscriber,
-/// `false` when one was already installed (e.g. by a test harness).
-/// Never panics: a second install attempt is a no-op.
+/// back to `info`. When `CORTEXENV_OTLP_ENDPOINT` is set, the
+/// `tracing-opentelemetry` layer is installed alongside the JSON layer
+/// (see [`crate::otel`]) so `http_request` / `execute.*` / `job.run`
+/// spans are exported as OTLP/HTTP; without an endpoint the subscriber
+/// is JSON-only, exactly as before. Returns `true` when this call
+/// installed the subscriber, `false` when one was already installed
+/// (e.g. by a test harness). Never panics: a second install attempt is
+/// a no-op.
 pub fn init_logging() -> bool {
     if LOGGING_INSTALLED.swap(true, Ordering::SeqCst) {
         return false;
@@ -36,13 +39,37 @@ pub fn init_logging() -> bool {
     let filter = std::env::var("CORTEXENV_LOG")
         .or_else(|_| std::env::var("RUST_LOG"))
         .unwrap_or_else(|_| "info".to_string());
-    let installed = tracing_subscriber::fmt()
+    let env_filter = tracing_subscriber::EnvFilter::try_new(&filter)
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    use tracing_subscriber::{layer::Layer as _, layer::SubscriberExt, util::SubscriberInitExt};
+    let fmt_layer = tracing_subscriber::fmt::layer()
         .json()
-        .with_env_filter(filter)
         .with_target(true)
         .with_current_span(true)
-        .try_init()
-        .is_ok();
+        .with_filter(env_filter);
+    let otel = crate::otel::install_from_env();
+    let installed = if let Some((handle, _)) = otel.as_ref() {
+        let otel_layer = tracing_opentelemetry::layer().with_tracer(handle.layer_tracer());
+        tracing_subscriber::registry()
+            .with(fmt_layer)
+            .with(otel_layer)
+            .try_init()
+            .is_ok()
+    } else {
+        tracing_subscriber::registry()
+            .with(fmt_layer)
+            .try_init()
+            .is_ok()
+    };
+    if installed {
+        if let Some((_, config)) = &otel {
+            tracing::info!(
+                endpoint = %config.endpoint,
+                service = %config.service_name,
+                "OpenTelemetry OTLP export enabled"
+            );
+        }
+    }
     if !installed {
         // Another subscriber was already set (tests do this); keep the
         // flag so later calls stay cheap no-ops.
