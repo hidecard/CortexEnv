@@ -6,12 +6,13 @@
  * - Show recent executions and re-display a result.
  * - Create / list / show agent sessions (HTTP session CRUD); the active
  *   session is shown in the status bar.
+ * - Run a task in the active agent session (POST
+ *   /v1/agent/sessions/{id}/run); the answer lands in the output channel.
  *
  * Honest limits (see README.md): code runs are stateless executions
- * through /v1/execute — they do not append to an agent session, and
- * there is no HTTP endpoint to *run* an agent session yet (the ReAct
- * loop lives in the agent crate, not the API crate), so the extension
- * offers session create/list/show, not agent runs.
+ * through /v1/execute — they do not append to an agent session. Agent
+ * runs go through the new /run endpoint; when the server has no LLM
+ * configured it answers 503, surfaced here as a readable error.
  */
 
 import * as vscode from 'vscode';
@@ -322,6 +323,36 @@ export function activate(context: vscode.ExtensionContext): void {
     void vscode.window.showInformationMessage('Active CortexEnv session cleared.');
   });
 
+  const runSession = vscode.commands.registerCommand('cortexenv.runSession', async () => {
+    const id = context.workspaceState.get<string>(ACTIVE_SESSION_KEY);
+    if (!id) {
+      void vscode.window.showWarningMessage(
+        'No active CortexEnv session — create one first (CortexEnv: Create Agent Session).',
+      );
+      return;
+    }
+    const task = await vscode.window.showInputBox({
+      placeHolder: 'What should the agent do?',
+      prompt: 'Task to run in the active agent session',
+    });
+    if (task === undefined || !task.trim()) {
+      return;
+    }
+    try {
+      const result = await makeClient().runSession(id, task.trim());
+      channel.appendLine(`── agent run (${result.session.title}) ──`);
+      channel.append(result.answer.endsWith('\n') ? result.answer : `${result.answer}\n`);
+      channel.appendLine(
+        `${result.iterations} iterations · ${result.repairs} repairs · ` +
+          `${result.model_calls} model calls · ~${result.tokens_estimated} tokens` +
+          `${result.partial ? ' · partial' : ''}${result.is_final ? '' : ' · not final'}`,
+      );
+      channel.show(true);
+    } catch (error) {
+      await handleError(error);
+    }
+  });
+
   context.subscriptions.push(
     channel,
     statusBar,
@@ -333,6 +364,7 @@ export function activate(context: vscode.ExtensionContext): void {
     listSessions,
     showSessionCmd,
     clearSession,
+    runSession,
   );
   refreshStatusBar();
 }

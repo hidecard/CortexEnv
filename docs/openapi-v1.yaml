@@ -156,6 +156,38 @@ paths:
         '204': { description: Deleted. }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /v1/agent/sessions/{id}/run:
+    post:
+      operationId: runAgentSession
+      summary: Run one task inside an agent session (Phase 15)
+      description: >
+        Resumes the session's conversation history and tool steps
+        through the ReAct loop, then persists the updated session.
+        Executions inside a run are bounded by the agent budgets, not
+        the durable daily quota. A failed run still persists partial
+        progress with Failed status (422); no LLM configured from the
+        environment returns 503.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SessionRunRequest' }
+      responses:
+        '200':
+          description: Run outcome plus the persisted post-run session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionRunResponse' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '422': { description: Run failed (budget, model, or tool error); session persisted with Failed status. }
+        '503': { description: No LLM configured from the environment (CORTEXENV_LLM_*). }
   /v1/stream:
     get:
       operationId: streamExecution
@@ -219,7 +251,7 @@ components:
         daily_limit_per_org: { type: integer, minimum: 0, description: '0 means unlimited.' }
     AgentSession:
       type: object
-      description: Stateful ReAct agent session (Phase 14). Runs happen through the agent API or CLI; there is no HTTP run endpoint yet.
+      description: Stateful ReAct agent session (Phase 14; HTTP run in Phase 15).
       required: [id, title, status, messages, steps, executions_total, model_calls_total, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
@@ -240,11 +272,31 @@ components:
           items: { type: object }
         executions_total: { type: integer, minimum: 0 }
         model_calls_total: { type: integer, minimum: 0 }
-        tokens_total: { type: integer, minimum: 0 }
+        tokens_estimated_total: { type: integer, minimum: 0 }
+        repairs_total: { type: integer, minimum: 0 }
         last_answer: { type: [string, 'null'] }
         last_metadata: { type: ['object', 'null'] }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
+    SessionRunRequest:
+      type: object
+      description: One task to run inside an agent session (Phase 15).
+      required: [task]
+      properties:
+        task: { type: string, description: 'Non-empty, at most 16 KiB.' }
+    SessionRunResponse:
+      type: object
+      description: Outcome of a session run plus the persisted post-run session (Phase 15).
+      required: [session, answer, iterations, repairs, model_calls, tokens_estimated, partial, is_final]
+      properties:
+        session: { $ref: '#/components/schemas/AgentSession' }
+        answer: { type: string }
+        iterations: { type: integer, minimum: 0 }
+        repairs: { type: integer, minimum: 0 }
+        model_calls: { type: integer, minimum: 0 }
+        tokens_estimated: { type: integer, minimum: 0 }
+        partial: { type: boolean }
+        is_final: { type: boolean }
     ExecutionRequestV1:
       type: object
       required: [schema_version, id, runtime, code, resources, network, target]

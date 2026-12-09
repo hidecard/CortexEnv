@@ -2,7 +2,7 @@
 //! session (Phase 14).
 //!
 //! A session is a durable conversation — message history plus tool
-//! steps — stored by `sandbox_api::sessions` (file-backed under the
+//! steps — stored by `sandbox_common::sessions` (file-backed under the
 //! data directory, in-memory otherwise). [`run_in_session`] loads the
 //! session, resumes the ReAct loop from its history via
 //! [`ReActAgent::run_resuming`], and persists the updated session,
@@ -22,7 +22,8 @@ use crate::{
     react::{AgentOutcome, AgentStep, ReActAgent, ReActError},
     ExecuteCode,
 };
-use sandbox_api::sessions::{AgentSession, SessionStatus, SessionStep, SessionStore};
+use async_trait::async_trait;
+use sandbox_common::sessions::{AgentSession, SessionStatus, SessionStep, SessionStore};
 use uuid::Uuid;
 
 /// Errors from running a task inside a session.
@@ -119,6 +120,41 @@ pub fn load_session(store: &dyn SessionStore, session_id: Uuid) -> Option<AgentS
     store.get(&session_id)
 }
 
+/// Object-safe runner for one task inside a persisted session (Phase 15).
+///
+/// This is what the HTTP API holds: the server can depend on the agent
+/// crate (the package cycle is broken because the session store types
+/// live in `sandbox-common`), but a generic `ReActAgent<M, T>` cannot
+/// sit in `AppState` directly. Any `ReActAgent` is a `SessionRunner`;
+/// tests inject fakes through the same trait.
+#[async_trait]
+pub trait SessionRunner: Send + Sync {
+    /// Run one task inside the session, resuming its history and
+    /// persisting the updated session (see [`run_in_session`]).
+    async fn run(
+        &self,
+        store: &dyn SessionStore,
+        session_id: Uuid,
+        task: &str,
+    ) -> Result<AgentOutcome, SessionRunError>;
+}
+
+#[async_trait]
+impl<M, T> SessionRunner for ReActAgent<M, T>
+where
+    M: ChatModel,
+    T: ExecuteCode,
+{
+    async fn run(
+        &self,
+        store: &dyn SessionStore,
+        session_id: Uuid,
+        task: &str,
+    ) -> Result<AgentOutcome, SessionRunError> {
+        run_in_session(self, store, session_id, task).await
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -128,7 +164,7 @@ mod tests {
     };
     use async_trait::async_trait;
     use chrono::Utc;
-    use sandbox_api::sessions::{FileSessionStore, MemorySessionStore};
+    use sandbox_common::sessions::{FileSessionStore, MemorySessionStore};
     use sandbox_common::{ExecutionRequest, ExecutionResult, Language, SandboxError};
     use std::{
         collections::VecDeque,

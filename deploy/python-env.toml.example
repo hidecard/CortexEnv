@@ -1,0 +1,9 @@
+# Example Python environment template
+# Copy to a path of your choice and point CORTEXENV_PYTHON_ENV_TEMPLATE at it.
+# The default template (no file set) is stdlib-only: no allowlisted packages,
+# no environment passthrough. Only list packages actually installed in the
+# execution image; anything else fails with ModuleNotFoundError anyway.
+interpreter = "python3"
+args = ["-I", "-S", "-"]
+env_allowlist = []
+allowlisted_packages = ["pandas", "polars", "numpy", "matplotlib", "scipy"]

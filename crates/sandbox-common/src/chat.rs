@@ -1,9 +1,8 @@
 //! Chat messages exchanged with a language model (Phase 14).
 //!
 //! Moved here from `sandbox-agent::llm` so the durable agent-session
-//! record (`sandbox-api::sessions`) and the agent can share one message
-//! type without a package cycle (`sandbox-agent` depends on
-//! `sandbox-api`, so the API crate cannot depend on the agent's types).
+//! record (`sandbox-common::sessions`) and the agent can share one message
+//! type without a package cycle.
 //! The agent re-exports these from `sandbox_agent::llm`, so existing
 //! `crate::llm::ChatMessage` paths keep working.
 

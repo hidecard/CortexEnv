@@ -12,6 +12,8 @@ use uuid::Uuid;
 pub mod chat;
 /// Versioned API request/result schemas and stable lifecycle/error contracts.
 pub mod contract;
+/// Stateful agent sessions: durable ReAct conversation + tool state.
+pub mod sessions;
 
 /// Supported execution languages.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,6 +257,19 @@ mod tests {
     fn defaults_deny_network() {
         assert_eq!(NetworkPolicy::default(), NetworkPolicy::Deny);
         assert!(ResourceLimits::default().validate().is_ok());
+    }
+
+    /// Safe defaults, pinned (Phase 15, TODO 267): the numbers in
+    /// `docs/safe-defaults.md` must not drift silently.
+    #[test]
+    fn resource_limit_defaults_are_pinned() {
+        let limits = ResourceLimits::default();
+        assert_eq!(limits.timeout_ms, 5_000);
+        assert_eq!(limits.cpu_quota_millis, 1_000);
+        assert_eq!(limits.memory_bytes, 128 * 1024 * 1024);
+        assert_eq!(limits.process_count, 32);
+        assert_eq!(limits.file_descriptors, 64);
+        assert_eq!(limits.output_bytes, 1024 * 1024);
     }
     #[test]
     fn rejects_zero_timeout() {

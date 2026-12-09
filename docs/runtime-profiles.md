@@ -4,11 +4,47 @@
 
 ## Current profiles
 
-| Language | Adapter | Input | Child process | Timeout | Runtime-local memory limit | Accepted network policy | Hostile-code boundary |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| `wasm` | Wasmtime 51 (out-of-process `cortexenv-wasm-helper` when the Linux supervisor is enabled; in-process in trusted mode) | Hexadecimal module bytes | Yes | Yes, per-execution epoch deadline | Yes, guest linear memory | `deny` | No |
-| `javascript` | `deno_core` (out-of-process `cortexenv-js-helper` when the Linux supervisor is enabled; in-process in trusted mode) | UTF-8 source text | Yes | Yes, deadline/interrupt behavior | No hard RSS limit; RLIMIT_AS floored to 2 TiB for V8's virtual reservations when supervised (cgroup bounds RSS where configured); no OS memory limit in-process | `deny` | No |
-| `python` | `python3` | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | `deny` | No |
+| Language | Adapter | Pinned version | Input | Child process | Timeout | Runtime-local memory limit | Filesystem policy | Default limits | Accepted network policy | Hostile-code boundary |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `wasm` | Wasmtime 51 (out-of-process `cortexenv-wasm-helper` when the Linux supervisor is enabled; in-process in trusted mode) | wasmtime 51.0.1 (locked in `Cargo.lock`; a test pins the profile string to the lockfile) | Hexadecimal module bytes | Yes | Yes, per-execution epoch deadline | Yes, guest linear memory | No filesystem: WASI preopens nothing, no host paths visible | `ResourceLimits::default()` except `process_count: 1` (guests spawn no OS processes) | `deny` | No |
+| `javascript` | `deno_core` (out-of-process `cortexenv-js-helper` when the Linux supervisor is enabled; in-process in trusted mode) | deno_core 0.338.0 (locked in `Cargo.lock`; a test pins the profile string to the lockfile) | UTF-8 source text | Yes | Yes, deadline/interrupt behavior | No hard RSS limit; RLIMIT_AS floored to 2 TiB for V8's virtual reservations when supervised (cgroup bounds RSS where configured); no OS memory limit in-process | No filesystem: no host paths visible, no file ops exposed | `ResourceLimits::default()` except `process_count: 1` | `deny` | No |
+| `python` | `python3` | python3 (system interpreter; see `docs/python-environment.md`) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Supervised: ephemeral `/workspace` (64 MiB) + `/tmp` (16 MiB) tmpfs only, `/usr` read-only; trusted mode: host cwd, no host paths beyond it | `ResourceLimits::default()` (5 s timeout, 128 MiB memory, 32 processes, 64 fds, 1 MiB output per stream) | `deny` | No |
+
+The per-runtime defaults are exposed as data: `Runtime::default_limits(language)`
+returns the profile's `default_limits`, and `RuntimeProfile` also carries
+`pinned_version` and `filesystem_policy`. A request that omits `limits`
+gets `ResourceLimits::default()` from the API layer; the profile defaults
+document the same values per runtime (with the process-count exception
+above) so callers can show them without guessing.
+
+## Runtime startup, signal, and timeout behavior (Phase 15)
+
+Startup: the WASM engine is validated once at `Runtime::new()` (a bad
+Wasmtime configuration fails the server start, not the first request).
+The JavaScript isolate is warmed once (`JS_RUNTIME_INIT`) because V8's
+one-time snapshot init races under concurrent isolate creation. Python
+starts a fresh interpreter per execution (`python3 -I -S -`, source on
+stdin, cleared environment); the interpreter path comes from the
+environment template (`docs/python-environment.md`).
+
+Signals: a Python child gets its own process group (`process_group(0)`)
+in the legacy path, or is PID 1 of its PID namespace behind the
+supervisor; on timeout or cancellation the whole group is killed
+(`kill_on_drop(true)` + process-group kill), and descendants die with
+it (proven by `supervised_descendant_is_killed_on_timeout`). There is
+no graceful-shutdown handshake with guest code: a deadline kill is a
+kill, and the result reports `timed_out: true` with `exit_code: null`.
+
+Timeouts: every execution is wrapped in `tokio::time::timeout` at the
+request's `timeout_ms` (default 5 s, per-runtime default in the profile
+above). WASM additionally enforces an epoch deadline inside the engine,
+so a module that ignores the outer kill still stops; JavaScript uses
+the isolate interrupt. Output flooding does not extend the deadline:
+stdout/stderr drains are bounded by `output_bytes` per stream, and
+once a stream delivers `output_bytes + 1 MiB` the drain stops reading
+it, so the child blocks on the OS pipe instead of the API copying its
+output until the deadline (see `OUTPUT_FLOOD_MARGIN_BYTES` in
+`crates/sandbox-runtime/src/python.rs`).
 
 Python uses `-I -S -`, clears the child environment, and uses a process group. Setting `CORTEXENV_ENABLE_LINUX_SANDBOX=true` runs Python behind the native `cortexenv-supervisor` helper: user/mount/PID/network/IPC/UTS namespaces, id maps written by the supervisor parent, cgroup attach before exec, a pivot_root minimal rootfs (read-only `/usr`, private tmpfs at `/tmp` (16 MiB) and `/workspace` (64 MiB), a minimal `/dev`, `/proc` masked to `/proc/self` where a fresh procfs mount is refused), rlimits, `no_new_privs`, dropped capabilities, and the Python seccomp allowlist; setup failure has no unrestricted fallback. WASM runs behind the same supervisor via the `cortexenv-wasm-helper` binary (one JSON request on stdin, one JSON result on stdout; WASM seccomp allowlist; the helper is bind-mounted to `/cortexenv-runtime` inside the new root). JavaScript runs behind the same supervisor via the `cortexenv-js-helper` binary (one JSON request on stdin, one JSON result on stdout; `deno_core` isolate in the helper process; JavaScript seccomp allowlist; the helper is bind-mounted to `/cortexenv-runtime` inside the new root); in trusted mode without the supervisor it falls back to the in-process isolate. The namespace `/workspace` is ephemeral and does not mount host input/output artifacts. When `CORTEXENV_CGROUP_ROOT` points to a writable delegated cgroup v2 subtree, the supervisor attaches its child to the cgroup before exec; without the supervisor, the legacy path separately uses the prepared admission lifecycle: workspace/cgroup creation, stopped-launcher attach, source-release permit, and cgroup cleanup.
 

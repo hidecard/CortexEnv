@@ -3292,7 +3292,6 @@ dependencies = [
  "hex",
  "mockall",
  "reqwest 0.12.28",
- "sandbox-api",
  "sandbox-common",
  "sandbox-core",
  "sandbox-runtime",
@@ -3310,6 +3309,7 @@ name = "sandbox-api"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "axum",
  "bytes",
  "chrono",
@@ -3324,6 +3324,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "reqwest 0.12.28",
+ "sandbox-agent",
  "sandbox-common",
  "sandbox-core",
  "sandbox-runtime",
@@ -3365,6 +3366,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "dashmap",
  "dotenvy",
  "figment",
  "pretty_assertions",
@@ -3435,6 +3437,7 @@ dependencies = [
  "sha2",
  "thiserror 1.0.69",
  "tokio",
+ "toml 0.8.23",
  "tracing",
  "uuid",
  "wasmtime",

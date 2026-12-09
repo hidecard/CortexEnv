@@ -1,4 +1,4 @@
-# CortexEnv for VS Code (Phase 14 skeleton — 0.1.0)
+# CortexEnv for VS Code (Phase 15 — 0.1.0)
 
 Run code in the CortexEnv sandbox and manage agent sessions without
 leaving VS Code. The extension talks to the CortexEnv v1 HTTP API
@@ -26,26 +26,39 @@ leaving VS Code. The extension talks to the CortexEnv v1 HTTP API
 | CortexEnv: List Agent Sessions | GET `/v1/agent/sessions`; picking one makes it active and shows its history. |
 | CortexEnv: Show Active Agent Session | GET `/v1/agent/sessions/{id}` for the active session (or pick one). |
 | CortexEnv: Clear Active Agent Session | Forget the active session (server-side session is untouched). |
+| CortexEnv: Run Task in Active Agent Session | Prompt for a task, POST it to `/v1/agent/sessions/{id}/run` for the active session; the answer + iteration/repair/model-call/token stats land in the **CortexEnv** output channel. Needs an active session first (create or list one). |
 
 ## Tests
 
-`npm test` compiles with `tsc` and runs `test/smoke.mjs`: the
-vscode-free client (`src/client.ts`) is exercised against a stub API
-in plain Node — 10 checks (execute, async, list/get execution,
-session create/list/get/delete, 404 + unreachable-server errors).
-The `src/extension.ts` glue (commands, quick picks, status bar) is
-not covered by automated tests; exercise it manually with `F5`.
+`npm test` compiles with `tsc` and runs two suites against a stub API
+in plain Node — no VS Code needed:
+
+- `test/smoke.mjs` — the vscode-free client (`src/client.ts`): 13
+  checks (execute, async, list/get execution, session
+  create/list/get/delete, `runSession` + its 404/503 errors, 404 +
+  unreachable-server errors).
+- `test/glue.mjs` — the `src/extension.ts` glue: the `vscode` module
+  is stubbed (via a `Module._load` patch), the real compiled extension
+  is loaded, `activate()` is called with a stub context, and the
+  registered commands are driven end to end: 15 checks (all 9 commands
+  registered; run-file sync with python/`.js` language mapping;
+  run-selection runs only the selection; async flow polls running →
+  completed; session create/list/show + status bar; `runSession`
+  posts the task and shows answer + stats; no-editor / no-active-
+  session warnings; unreachable-server, 404, and 503 errors surface as
+  readable messages instead of crashing).
 
 ## Limits (honest)
 
 - **Code runs are stateless.** `/v1/execute` runs one snippet in a
   fresh sandbox; a run does not append to an agent session and does
   not share state with the previous run.
-- **No agent run from the editor.** There is no HTTP endpoint to *run*
-  an agent session yet — the ReAct loop lives in the `sandbox-agent`
-  crate, which the API crate cannot depend on (package cycle). Run
-  agent sessions from the CLI (`cortexenv agent session run`) and use
-  this extension to create/list/show them; see `docs/agent-sessions.md`.
+- **Agent runs need a configured LLM.** `POST /v1/agent/sessions/{id}/run`
+  answers 503 when the server has no agent LLM configured; the
+  extension surfaces that as a readable error. Agent runs are also
+  bound to the session's owner: a 404 means unknown session or a
+  session owned by someone else, and a 422 means the run itself
+  failed.
 - **Runtimes:** python and javascript only (the runtimes `/v1/execute`
   accepts). TypeScript, shell, and wasm files are not mapped.
 - The extension is a skeleton: no tree view, no inline result

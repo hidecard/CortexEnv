@@ -2,7 +2,7 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-use sandbox_common::{ExecutionRequest, ExecutionResult, Language, SandboxError};
+use sandbox_common::{ExecutionRequest, ExecutionResult, Language, ResourceLimits, SandboxError};
 use sandbox_core::{log_execution_start, security::SecurityMode, SandboxEngine};
 use std::{
     sync::{
@@ -15,8 +15,13 @@ use tokio::time::sleep;
 
 mod javascript;
 mod python;
+mod python_env;
 mod supervised;
 mod wasm;
+
+/// Python environment template (interpreter, flags, env allowlist,
+/// allowlisted packages).
+pub use python_env::PythonEnvTemplate;
 
 /// Runtime dispatcher.
 pub struct Runtime {
@@ -33,12 +38,18 @@ pub enum RuntimeInput {
 }
 
 /// Static capability and security profile for one runtime adapter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeProfile {
     /// Runtime language exposed to callers.
     pub language: Language,
     /// Adapter/runtime name.
     pub runtime: &'static str,
+    /// Pinned adapter version (Phase 15, TODO 141): the exact version
+    /// locked in `Cargo.lock` for WASM/JavaScript, or the interpreter
+    /// selector for Python. A test pins these strings against
+    /// `Cargo.lock` so a dependency bump cannot silently drift the
+    /// documented profile.
+    pub pinned_version: &'static str,
     /// Expected request payload encoding.
     pub input: RuntimeInput,
     /// Whether the adapter launches a separate operating-system process.
@@ -47,16 +58,49 @@ pub struct RuntimeProfile {
     pub timeout: bool,
     /// Whether the adapter enforces its runtime-local memory bound.
     pub memory_limit: bool,
+    /// Filesystem policy for the runtime (Phase 15, TODO 139): what
+    /// the guest can see, in one line. This is the enforced policy,
+    /// not an aspiration.
+    pub filesystem_policy: &'static str,
+    /// Per-runtime resource profile defaults (Phase 15, TODO 140):
+    /// the limits applied when a request omits them. Identical to
+    /// `ResourceLimits::default()` except where the runtime cannot use
+    /// a dimension at all (WASM/JavaScript guests spawn no OS
+    /// processes, so their process ceiling is 1).
+    pub default_limits: ResourceLimits,
     /// Network policies accepted by the current adapter.
     pub network: &'static str,
     /// Whether a complete host isolation boundary is active.
     pub hostile_code_boundary: bool,
 }
 
+const fn default_limits() -> ResourceLimits {
+    ResourceLimits {
+        timeout_ms: 5_000,
+        cpu_quota_millis: 1_000,
+        memory_bytes: 128 * 1024 * 1024,
+        process_count: 32,
+        file_descriptors: 64,
+        output_bytes: 1024 * 1024,
+    }
+}
+
+const fn single_process_limits() -> ResourceLimits {
+    ResourceLimits {
+        timeout_ms: 5_000,
+        cpu_quota_millis: 1_000,
+        memory_bytes: 128 * 1024 * 1024,
+        process_count: 1,
+        file_descriptors: 64,
+        output_bytes: 1024 * 1024,
+    }
+}
+
 const RUNTIME_PROFILES: [RuntimeProfile; 3] = [
     RuntimeProfile {
         language: Language::Wasm,
         runtime: "wasmtime",
+        pinned_version: "wasmtime 51.0.1",
         input: RuntimeInput::WasmHex,
         // Out-of-process `cortexenv-wasm-helper` behind the supervisor
         // when the Linux sandbox is enabled; in-process Wasmtime in
@@ -64,12 +108,15 @@ const RUNTIME_PROFILES: [RuntimeProfile; 3] = [
         child_process: true,
         timeout: true,
         memory_limit: true,
+        filesystem_policy: "no filesystem: WASI preopens nothing, no host paths visible",
+        default_limits: single_process_limits(),
         network: "deny",
         hostile_code_boundary: false,
     },
     RuntimeProfile {
         language: Language::JavaScript,
         runtime: "deno_core",
+        pinned_version: "deno_core 0.338.0",
         input: RuntimeInput::SourceText,
         // Out-of-process `cortexenv-js-helper` behind the supervisor
         // when the Linux sandbox is enabled; in-process `deno_core` in
@@ -79,16 +126,21 @@ const RUNTIME_PROFILES: [RuntimeProfile; 3] = [
         child_process: true,
         timeout: true,
         memory_limit: false,
+        filesystem_policy: "no filesystem: no host paths visible, no file ops exposed",
+        default_limits: single_process_limits(),
         network: "deny",
         hostile_code_boundary: false,
     },
     RuntimeProfile {
         language: Language::Python,
         runtime: "python3",
+        pinned_version: "python3 (system interpreter)",
         input: RuntimeInput::SourceText,
         child_process: true,
         timeout: true,
         memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: default_limits(),
         network: "deny",
         hostile_code_boundary: false,
     },
@@ -130,6 +182,12 @@ impl Runtime {
     /// Return the static capability profile for a requested language.
     pub fn profile(language: Language) -> Option<&'static RuntimeProfile> {
         runtime_profile(language)
+    }
+
+    /// Per-runtime resource profile defaults for a language (Phase 15,
+    /// TODO 140). `None` for an unregistered language.
+    pub fn default_limits(language: Language) -> Option<ResourceLimits> {
+        runtime_profile(language).map(|profile| profile.default_limits.clone())
     }
 
     /// Execute a request. WASM `code` is a hex-encoded module; JavaScript and Python `code` is source text.
@@ -253,6 +311,96 @@ mod tests {
         assert!(python.child_process);
         assert!(python.memory_limit);
         assert!(!python.hostile_code_boundary);
+    }
+
+    #[test]
+    fn profiles_carry_filesystem_policy_resource_defaults_and_pinned_versions() {
+        let global = ResourceLimits::default();
+        for profile in runtime_profiles() {
+            assert!(
+                !profile.filesystem_policy.is_empty(),
+                "{:?} needs a filesystem policy",
+                profile.language
+            );
+            assert!(
+                !profile.pinned_version.is_empty(),
+                "{:?} needs a pinned version",
+                profile.language
+            );
+            assert_eq!(profile.default_limits.timeout_ms, global.timeout_ms);
+            assert_eq!(profile.default_limits.memory_bytes, global.memory_bytes);
+            assert_eq!(profile.default_limits.output_bytes, global.output_bytes);
+            assert_eq!(
+                profile.default_limits.file_descriptors,
+                global.file_descriptors
+            );
+            assert_eq!(
+                profile.default_limits.cpu_quota_millis,
+                global.cpu_quota_millis
+            );
+        }
+        assert_eq!(
+            Runtime::profile(Language::Python).unwrap().default_limits,
+            global
+        );
+        assert_eq!(
+            Runtime::profile(Language::Wasm)
+                .unwrap()
+                .default_limits
+                .process_count,
+            1,
+            "WASM guests spawn no OS processes"
+        );
+        assert_eq!(
+            Runtime::profile(Language::JavaScript)
+                .unwrap()
+                .default_limits
+                .process_count,
+            1,
+            "JavaScript guests spawn no OS processes"
+        );
+        assert_eq!(Runtime::default_limits(Language::Python).unwrap(), global);
+    }
+
+    #[test]
+    fn pinned_adapter_versions_match_cargo_lock() {
+        let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let lock = std::fs::read_to_string(manifest_dir.join("../../Cargo.lock"))
+            .expect("workspace Cargo.lock must exist");
+        let locked = |name: &str| -> String {
+            let mut lines = lock.lines();
+            while let Some(line) = lines.next() {
+                if line.trim() == "[[package]]" {
+                    let name_line = lines.next().unwrap_or("");
+                    if name_line.trim() == format!("name = \"{name}\"") {
+                        let version_line = lines.next().unwrap_or("");
+                        return version_line
+                            .trim()
+                            .trim_start_matches("version = ")
+                            .trim_matches('"')
+                            .to_string();
+                    }
+                }
+            }
+            panic!("{name} not found in Cargo.lock");
+        };
+        assert_eq!(
+            Runtime::profile(Language::Wasm).unwrap().pinned_version,
+            format!("wasmtime {}", locked("wasmtime"))
+        );
+        assert_eq!(
+            Runtime::profile(Language::JavaScript)
+                .unwrap()
+                .pinned_version,
+            format!("deno_core {}", locked("deno_core"))
+        );
+        assert!(
+            Runtime::profile(Language::Python)
+                .unwrap()
+                .pinned_version
+                .starts_with("python3"),
+            "Python pins the interpreter selector, not a crate version"
+        );
     }
 
     // Wasmtime 51's Windows epoch-trap unwind path can abort the test process

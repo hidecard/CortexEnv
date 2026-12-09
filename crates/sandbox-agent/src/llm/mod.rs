@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 /// Chat message types, shared with the durable agent-session record
-/// (`sandbox-api::sessions`) via `sandbox-common`.
+/// (`sandbox-common::sessions`).
 pub use sandbox_common::chat::{ChatMessage, ChatRole};
 
 /// Errors returned by a language-model provider.

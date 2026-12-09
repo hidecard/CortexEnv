@@ -74,6 +74,25 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204);
     return res.end();
   }
+  if (req.method === 'POST' && url.pathname === `/v1/agent/sessions/${SESSION_ID}/run`) {
+    assert.equal(body.task, 'add 2 and 2');
+    return json(res, 200, {
+      session: { id: SESSION_ID, title: 'Smoke session', status: 'active', owner: null, messages: [], steps: [], executions_total: 1, model_calls_total: 1, created_at: '2026-12-09T12:00:00Z', updated_at: '2026-12-09T12:00:00Z' },
+      answer: '4',
+      iterations: 2,
+      repairs: 0,
+      model_calls: 1,
+      tokens_estimated: 42,
+      partial: false,
+      is_final: true,
+    });
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/agent/sessions/missing/run') {
+    return json(res, 404, { error: 'unknown session' });
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/agent/sessions/unconfigured/run') {
+    return json(res, 503, { error: 'agent LLM not configured' });
+  }
   if (req.method === 'GET' && url.pathname === '/v1/agent/sessions/missing') {
     return json(res, 404, { error: 'not found' });
   }
@@ -120,6 +139,19 @@ try {
   await client.deleteSession(SESSION_ID);
   console.log('PASS deleteSession');
 
+  const run = await client.runSession(SESSION_ID, 'add 2 and 2');
+  assert.equal(run.answer, '4');
+  assert.equal(run.iterations, 2);
+  assert.equal(run.model_calls, 1);
+  assert.equal(run.is_final, true);
+  console.log('PASS runSession');
+
+  await assert.rejects(() => client.runSession('missing', 'x'), /404/);
+  console.log('PASS runSession 404 surfaces as error');
+
+  await assert.rejects(() => client.runSession('unconfigured', 'x'), /503|not configured/);
+  console.log('PASS runSession 503 surfaces as error');
+
   await assert.rejects(() => client.getSession('missing'), /404/);
   console.log('PASS 404 surfaces as error');
 
@@ -127,7 +159,7 @@ try {
   await assert.rejects(() => unreachable.execute('python', 'x'), /Cannot reach CortexEnv/);
   console.log('PASS unreachable server surfaces as error');
 
-  console.log('SMOKE OK — 10 checks passed');
+  console.log('SMOKE OK — 13 checks passed');
 } finally {
   server.close();
 }

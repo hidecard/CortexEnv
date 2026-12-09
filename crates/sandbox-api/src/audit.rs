@@ -45,6 +45,8 @@ pub mod kinds {
     pub const APPROVAL_DECIDED: &str = "approval.decided";
     /// A destructive action was blocked for lack of approval.
     pub const APPROVAL_BLOCKED: &str = "approval.blocked";
+    /// An agent session run completed over HTTP (Phase 15).
+    pub const AGENT_SESSION_RUN: &str = "agent.session.run";
 }
 
 /// One audit event.

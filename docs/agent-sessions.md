@@ -6,10 +6,13 @@ off instead of starting from a bare task.
 
 ## Storage
 
-`crates/sandbox-api/src/sessions.rs` — `AgentSession` (`id`, `owner`,
+`crates/sandbox-common/src/sessions.rs` — `AgentSession` (`id`, `owner`,
 `title`, `status`, `messages`, `steps`, `executions_total`,
-`model_calls_total`, `tokens_total`, `last_answer`, `last_metadata`,
-`created_at`, `updated_at`) and `SessionStore`. The server uses
+`model_calls_total`, `tokens_estimated_total`, `repairs_total`,
+`last_answer`, `last_metadata`, `created_at`, `updated_at`) and
+`SessionStore`. The record type moved here from `sandbox-api` in
+Phase 15 so both the API server and the agent can depend on it
+without a package cycle. The server uses
 `FileSessionStore` under `<data-dir>/sessions/<uuid>.json` (atomic
 writes; a corrupt file is skipped with a warning, not a crash) when a
 data directory is configured, otherwise `MemorySessionStore`.
@@ -20,7 +23,8 @@ API and agent crates share the type without a package cycle.
 session, resumes the ReAct loop with its prior messages/steps
 (`react.rs::run_resuming`), and persists the result, including
 partial progress when a run fails. Budgets are fresh per run; the
-counters (`executions_total`, `model_calls_total`, `tokens_total`)
+counters (`executions_total`, `model_calls_total`,
+`tokens_estimated_total`, `repairs_total`)
 are cumulative across runs. `AgentStep` is now
 Serialize/Deserialize so steps round-trip through JSON.
 
@@ -32,6 +36,7 @@ Serialize/Deserialize so steps round-trip through JSON.
 | `GET` | `/v1/agent/sessions` | Owner-scoped list (Operators see all). |
 | `GET` | `/v1/agent/sessions/{id}` | Full session incl. messages + steps. |
 | `DELETE` | `/v1/agent/sessions/{id}` | `204`. |
+| `POST` | `/v1/agent/sessions/{id}/run` | Run one task in the session (Phase 15, see below). |
 
 Owner scoping: a principal that may not see a session gets `404`,
 not `403`, so session existence does not leak across tenants. In
@@ -55,23 +60,51 @@ and fails closed when no LLM is configured
 (`CORTEXENV_LLM_BASE_URL` unset). The data directory defaults to the
 server's and can be overridden with `--data-dir`.
 
-## Honest gap: no HTTP run endpoint
+## HTTP run endpoint (Phase 15)
 
-There is deliberately no `POST /v1/agent/sessions/{id}/run`. The
-server package cannot depend on the agent package — that would be a
-cargo package cycle (`sandbox-agent` already depends on
-`sandbox-api`). Runs go through the agent Rust API
-(`sandbox_agent::sessions::run_in_session`) or the CLI. Exposing a
-run over HTTP needs the ReAct loop in a crate both sides can depend
-on; that refactor is a follow-up, not this phase. The VS Code
-extension therefore offers session create/list/show, not agent runs.
+`POST /v1/agent/sessions/{id}/run` with body `{"task": "..."}` runs
+one task inside the session over HTTP. The ReAct loop resumes the
+session's conversation history and tool steps, then persists the
+updated session — including partial progress when the run fails.
+
+The Phase 14 gap is closed: the session record/store types moved
+from `sandbox-api` to `sandbox-common/src/sessions.rs`, so
+`sandbox-agent` no longer depends on `sandbox-api` and the API server
+can depend on the agent. The server holds the loop behind an
+object-safe `sandbox_agent::sessions::SessionRunner` trait
+(`AppState.session_runner`); any `ReActAgent` is a runner, and tests
+inject fakes through the same trait.
+
+- `200` — `{"session", "answer", "iterations", "repairs",
+  "model_calls", "tokens_estimated", "partial", "is_final"}`; the
+  session in the response is the persisted post-run state.
+- `400` — the task is empty or larger than 16 KiB.
+- `404` — unknown session, or another principal's session.
+- `422` — the run failed (budget exhausted, model/tool error). The
+  session was still persisted with `Failed` status and the new
+  messages/steps, so it can be resumed again with a fresh budget.
+- `503` — no LLM is configured from the environment
+  (`CORTEXENV_LLM_BASE_URL` / `CORTEXENV_LLM_API_KEY` /
+  `CORTEXENV_LLM_MODEL`); session CRUD is unaffected. The server logs
+  this once at startup instead of failing to start.
+
+Executions inside a run are bounded by the agent budgets, not the
+durable daily quota, and run through the same sandboxed runtime as
+the CLI (`RuntimeTool`). The run itself is audit-logged as
+`agent.session.run`. The VS Code extension can now offer a Run
+Session command (see `extensions/vscode/README.md`).
 
 ## Tests
 
 `sandbox-agent`: 5 session tests (resume appends messages, steps
 persist across runs, failure keeps partial progress, cumulative
-counters, corrupt file skipped). `sandbox-api`: 5 `sessions.rs` unit
-tests + 2 HTTP tests (create/list/get/delete round-trip, owner
-scoping 404). CLI session commands were verified end-to-end against
+counters, corrupt file skipped). `sandbox-common`: 5 `sessions.rs`
+unit tests (store CRUD + owner scoping, reopen with history intact,
+corrupt file skipped, JSON round-trip, title rules).
+`sandbox-api`: 2 HTTP tests (create/list/get/delete round-trip,
+owner scoping 404) + 5 run-endpoint tests (503 without a runner,
+task/session validation, injected-runner persistence + audit event,
+end-to-end with the real ReAct loop incl. 422 partial persistence,
+run owner scoping). CLI session commands were verified end-to-end against
 a temp data dir (create/list/show/delete; run fails closed without
 LLM env).

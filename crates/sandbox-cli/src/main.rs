@@ -7,7 +7,7 @@ use sandbox_agent::{
 };
 use sandbox_api::audit::AuditLog;
 use sandbox_api::durable::{backup_data_dir, restore_data_dir, JobStore};
-use sandbox_api::sessions::{AgentSession, FileSessionStore, SessionStore};
+use sandbox_common::sessions::{AgentSession, FileSessionStore, SessionStore};
 use sandbox_common::{ExecutionRequest, Language, NetworkPolicy, ResourceLimits};
 use sandbox_runtime::Runtime;
 use std::{fs, path::PathBuf, sync::Arc};

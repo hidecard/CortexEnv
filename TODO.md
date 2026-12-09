@@ -95,7 +95,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Python adapter optional cgroup path ကို prepared admission lifecycle နှင့် ချိတ်ရန်
 - [x] Python-only opt-in native supervisor launcher (`cortexenv-supervisor`) with user/mount/PID/network/IPC/UTS namespaces, capability drop, read-only `/usr`, bounded private tmpfs, rlimits, `no_new_privs`, and the Python seccomp allowlist (replaces the earlier bubblewrap launcher)
 - [x] Conditional harmless Python namespace smoke test for namespace IDs, filesystem/tmpfs limits, capability state, workspace writes, and host-loopback separation — now runs behind the native supervisor, not bubblewrap
-- The remaining unchecked filesystem-policy items below mean complete child-supervisor enforcement is still not certified; the pivot_root minimal rootfs is implemented (Phase 11) and the 5 escape tests pass un-ignored in this VM, but the pivot fallback still warns-and-continues instead of failing closed, and WASM/JS supervision (JS) plus disposable-VM/deployment evidence remain open.
+- The remaining unchecked filesystem-policy items below mean complete child-supervisor enforcement is still not certified; the pivot_root minimal rootfs is implemented (Phase 11) and the 5 escape tests pass un-ignored in this VM, the pivot fallback is fail-closed in restricted mode since Phase 12 (`--require-pivot`, exit 77), and WASM/JS supervision is done (helpers in Phases 11/12); disposable-VM/deployment evidence remains open.
 - [ ] Child နှင့် descendants များကို cgroup ထဲ attach လုပ်ရန် — supervisor တွင် `--cgroup-procs` attach code ပါပြီ၊ သို့သော် ဤ VM တွင် delegated cgroup root မရှိသဖြင့် kernel attach ကို verify မလုပ်နိုင်သေး
 - [x] CPU, memory, swap, pids limits ကို cgroup v2 configuration အဖြစ်ရေးရန်; kernel exhaustion evidence — memory/CPU/FD exhaustion ကို rlimit ဖြင့် verify ပြီ၊ swap/pids cgroup evidence မပြီးသေး
 - [x] Child-side user namespace နှင့် unprivileged UID/GID mapping primitive ထည့်ရန်; supervisor launch integration ပြီး — parent က child ၏ id maps ကို ရေးသည်၊ smoke test တွင် namespace inode ကွဲပြားကြောင်း verify ပြီ
@@ -113,7 +113,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Filesystem access ကို explicit workspace/input/output mount များထဲတွင် ကန့်သတ်ရန် — pivot_root minimal rootfs (Phase 11): only `/usr` (read-only), `/workspace` + `/tmp` tmpfs, minimal `/dev`, `/proc`, `/sys`, `/etc` exist in the new root; escape tests pass un-ignored in this VM.
 - [x] Process-tree cancellation နှင့် descendant cleanup ထည့်ရန် — process-group kill + descendant-killed-on-timeout test pass ပြီ
 - [x] cgroup kill support အသုံးပြုရန်; supervisor `--cgroup-procs` attach နှင့် ချိတ်ပြီ၊ သို့သော် ဤ VM တွင် delegated cgroup root မရှိသဖြင့် kernel-level cgroup kill ကို verify မလုပ်နိုင်သေး
-- [ ] Stdout/stderr backpressure ထည့်ရန်
+- [x] Stdout/stderr backpressure ထည့်ရန် — Phase 15: Python drain stops reading a stream after `output_bytes + 1 MiB` (`OUTPUT_FLOOD_MARGIN_BYTES` in `crates/sandbox-runtime/src/python.rs`), so a flooding child blocks on the OS pipe instead of the API copying/discarding forever; capture stays bounded, finite floods still complete truncated, execution still ends at its deadline. Unit test `drain_stream_stops_after_flood_margin` pins the bound. WASM/JS were already bounded (helper stdout cap / `OutputCapture` limit).
 - [x] Output size cap ထည့်ရန် — adapter က output stream တစ်ခုချင်းစီကို truncate လုပ်သည်; `supervised_output_flood_is_truncated` တွင် verify ပြီ
 - [x] Required isolation control မရှိပါက fail closed လုပ်ရန် — supervisor binary မရှိလျှင် `SandboxError::Isolation`၊ supervisor exit 77 ကို `Isolation` အဖြစ် map လုပ်သည်၊ restricted mode တွင် supervisor မပါဘဲ Python ကို reject လုပ်သည်
 - [x] Trusted-development mode နှင့် restricted/production mode ခွဲထားရန်
@@ -130,18 +130,18 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 > လက်ရှိ WASM timeout/memory နှင့် Python child-process cleanup သည် baseline implementation ဖြစ်ပြီး full security profile မဟုတ်ပါ။ Phase 2 isolation ပြီးမှ runtime profile complete ဟု သတ်မှတ်မည်။
 - [x] Python runtime startup command သတ်မှတ်ရန်
 - [x] Python process-group cleanup ထည့်ရန်
-- [ ] Python environment template သတ်မှတ်ရန်
-- [ ] Allowlisted packages ထည့်ရန် — pandas, polars, numpy, matplotlib, scipy လိုအပ်သလောက်
+- [x] Python environment template သတ်မှတ်ရန် — Phase 15: `PythonEnvTemplate` (`crates/sandbox-runtime/src/python_env.rs`, `CORTEXENV_PYTHON_ENV_TEMPLATE` TOML file or default), wired into the Python launch path (interpreter + `-I -S -` args + env passthrough after `env_clear`); invalid templates fail closed. Example `deploy/python-env.toml.example`, docs `docs/python-environment.md`.
+- [x] Allowlisted packages ထည့်ရန် — pandas, polars, numpy, matplotlib, scipy လိုအပ်သလောက် — Phase 15: `allowlisted_packages` in the Python environment template (default stdlib-only; the five data packages are in the example template and parsed by test). The template documents availability; packages are installed into the image by the operator, imports of anything not installed fail with `ModuleNotFoundError`, and `pip install` cannot work (isolated mode, cleared env, no network).
 - [x] Package installation ကို default ပိတ်ရန်
 - [x] WASM/WASI runtime profile သတ်မှတ်ရန် — core WASM profile; WASI capabilities မပေးသေး
 - [x] WASM epoch timeout ထည့်ရန်
 - [x] WASM memory limit enforce လုပ်ရန်
-- [ ] Per-runtime filesystem/network policy သတ်မှတ်ရန်
-- [ ] Per-runtime resource profile သတ်မှတ်ရန်
-- [ ] Runtime version pinning ထည့်ရန်
+- [x] Per-runtime filesystem/network policy သတ်မှတ်ရန် — Phase 15: `RuntimeProfile.filesystem_policy` per runtime (WASM: no filesystem, WASI preopens nothing; JS: no filesystem/file ops; Python: supervised ephemeral /workspace + /tmp tmpfs, /usr read-only) + `network: deny` for all three. See `docs/runtime-profiles.md`.
+- [x] Per-runtime resource profile သတ်မှတ်ရန် — Phase 15: `RuntimeProfile.default_limits` per runtime (`Runtime::default_limits(language)`), pinned by test against `ResourceLimits::default()` (WASM/JS `process_count: 1` — guests spawn no OS processes). See `docs/runtime-profiles.md`.
+- [x] Runtime version pinning ထည့်ရန် — Phase 15: `RuntimeProfile.pinned_version` (wasmtime 51.0.1, deno_core 0.338.0, python3 system interpreter), pinned by test `pinned_adapter_versions_match_cargo_lock` against `Cargo.lock`. See `docs/runtime-profiles.md`.
 - [x] Runtime capability discovery ထည့်ရန် — `sandbox-runtime::runtime_profiles()` and [`docs/runtime-profiles.md`](docs/runtime-profiles.md)
-- [ ] Runtime startup, signal, timeout behavior document လုပ်ရန်
-- [ ] Unsupported runtime request ကို clear error ဖြင့် reject လုပ်ရန်
+- [x] Runtime startup, signal, timeout behavior document လုပ်ရန် — Phase 15: "Runtime startup, signal, and timeout behavior" section in `docs/runtime-profiles.md` (engine validation, V8 warmup, Python per-execution start, process-group kill, deadline kill semantics, flood behavior).
+- [x] Unsupported runtime request ကို clear error ဖြင့် reject လုပ်ရန် — Phase 15: unknown runtime already returned 400; test now pins that the v1 error names the supported runtimes (wasm, javascript, python) in the message (`malformed_requests_are_rejected_before_execution`).
 
 ### Exit gate
 
@@ -230,7 +230,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] User, developer, operator, administrator roles သတ်မှတ်ရန် (Phase 6: hierarchical roles in `auth.rs`)
 - [x] Role-based authorization ထည့်ရန် (Phase 6: metrics Operator+, upload Developer+, audit read Administrator, delete-any Administrator)
 - [ ] Per-user/project/organization quota ထည့်ရန် (partial: per-user + per-org quota done in Phase 6; daily execution quota made durable in Phase 14 — file-backed per-day counters under `<data-dir>/quota/usage.json`, rebuilt from the job store, `GET /v1/quota`; per-project not done — no project model; still single-node only)
-- [ ] Distributed rate limit လိုအပ်ချက် သတ်မှတ်ရန် (in-memory per-principal rate limiter only; no distributed store/requirement yet)
+- [x] Distributed rate limit လိုအပ်ချက် သတ်မှတ်ရန် — Phase 15: requirements defined in `docs/distributed-rate-limit.md` (single enforcement point, fail-closed on store loss, ≤10 ms p99, atomic check-and-record, durability, tenant scoping; Redis/Postgres/leader options undecided). No distributed store implemented.
 - [x] Job, workspace, file, artifact ownership checks ထည့်ရန် (Phase 6: `job_visible_to` owner-or-Operator+ checks on get/list/cancel/delete/upload/download/stream)
 - [x] Audit event schema သတ်မှတ်ရန် (Phase 6: hash-chained JSONL schema in `audit.rs`)
 - [ ] Login, execution, download, policy change, deletion event များ audit လုပ်ရန် (partial: login/execution/download/deletion events done in Phase 6; policy-change events not done — no policy-change endpoint)
@@ -264,10 +264,10 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Dashboards ထည့်ရန် — `monitoring/grafana-dashboard.json` (5 panels); Phase 7. Import-only; not run against live Prometheus.
 - [x] Alert rules ထည့်ရန် — `monitoring/prometheus-rules.yml` (6 alerts); Phase 7. Parse-checked only.
 - [x] Startup configuration validation ထည့်ရန် — security mode is rejected before the API runtime starts when the supervisor is unavailable.
-- [ ] Safe defaults သတ်မှတ်ရန်
+- [x] Safe defaults သတ်မှတ်ရန် — Phase 15: `docs/safe-defaults.md` pins every default (mode, network deny, pip off, output/timeout/memory caps, queue bounds, open-auth dev default, audit always-on, metrics Operator+, LLM unconfigured, delete approval opt-in) with the tests that assert each row; `resource_limit_defaults_are_pinned` added in `sandbox-common`.
 - [x] Step-by-step local/API/Docker/security-smoke usage guide ရေးရန် — [`docs/quickstart.md`](docs/quickstart.md)
 - [x] TLS/reverse proxy deployment guide ရေးရန် — `docs/operations.md` (Caddy + nginx); Phase 7. Not tested end-to-end in this VM.
-- [ ] Release artifacts pin/sign/scan လုပ်ရန်
+- [ ] Release artifacts pin/sign/scan လုပ်ရန် — pin: `Cargo.lock` committed, versions pinned in profiles (Phase 15); scan: RustSec audit script + SBOM (`docs/dependency-audit.json`, `docs/sbom.json`) + Trivy CI step (commit 7b0de3e, awaiting first CI run). Sign: still open — needs an operator-held signing key; no signing is wired.
 - [x] Incident response runbook ရေးရန် — `docs/operations.md`; Phase 7. Not drilled.
 - [x] Upgrade/rollback runbook ရေးရန် — `docs/operations.md`; Phase 7. Not drilled.
 - [x] Capacity planning guide ရေးရန် — `docs/operations.md`; Phase 7.
@@ -304,7 +304,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Data deletion/export control ထည့်ရန်
 - [x] English/Burmese localization ထည့်ရန်
 - [ ] Accessibility နှင့် responsive layout စစ်ရန်
-- [ ] Frontend unit/integration/E2E tests ထည့်ရန်
+- [ ] Frontend unit/integration/E2E tests ထည့်ရန် — unit: `web/` npm test 62 passed (Phase 10); integration/E2E: still open — needs a browser E2E pass (no browser in this VM).
 
 ### Exit gate
 
@@ -329,7 +329,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Data-analysis correctness sample suite ထည့်ရန် — `sandbox-agent/src/correctness.rs`: 5 known-answer CSV tasks run through the agent path (Phase 9)
 - [x] Hallucinated result warning ထည့်ရန် — `AnalysisVerdict`: claimed numbers checked against values recomputed from execution stdout (Phase 9)
 - [x] User approval မရှိဘဲ result ကို final အဖြစ် မတင်ရန် — `AgentOutcome::is_final()` false until `approve_final(approval_id)`; web UI shows Draft until approved (Phase 9)
-- [x] Stateful agent sessions ထည့်ရန် — Phase 14: ReAct conversation/tool state persists across runs (`sandbox-agent/src/sessions.rs` + `sandbox-api/src/sessions.rs`, file-backed `sessions/<uuid>.json`, `POST/GET /v1/agent/sessions`, `GET/DELETE /v1/agent/sessions/:id`, CLI `cortexenv agent session ...`); no HTTP run endpoint yet (package cycle — see `docs/agent-sessions.md`).
+- [x] Stateful agent sessions ထည့်ရန် — Phase 14: ReAct conversation/tool state persists across runs (`sandbox-agent/src/sessions.rs` + `sandbox-api/src/sessions.rs`, file-backed `sessions/<uuid>.json`, `POST/GET /v1/agent/sessions`, `GET/DELETE /v1/agent/sessions/:id`, CLI `cortexenv agent session ...`); HTTP run endpoint added in Phase 15 (`POST /v1/agent/sessions/:id/run`, package cycle fixed by moving the session store to `sandbox-common`; see `docs/agent-sessions.md`)..
 
 ### Exit gate
 

@@ -11,6 +11,7 @@
  * - GET  /v1/agent/sessions     -> AgentSession[]
  * - GET  /v1/agent/sessions/{id} -> AgentSession
  * - DELETE /v1/agent/sessions/{id}
+ * - POST /v1/agent/sessions/{id}/run {task} -> SessionRunResult
  *
  * Auth: `X-API-Key` header when an API key is configured.
  */
@@ -48,6 +49,18 @@ export interface AgentSession {
   model_calls_total: number;
   created_at: string;
   updated_at: string;
+}
+
+/** Result of POST /v1/agent/sessions/{id}/run. */
+export interface SessionRunResult {
+  session: AgentSession;
+  answer: string;
+  iterations: number;
+  repairs: number;
+  model_calls: number;
+  tokens_estimated: number;
+  partial: boolean;
+  is_final: boolean;
 }
 
 export interface ExecutionList {
@@ -152,5 +165,19 @@ export class CortexEnvClient {
 
   deleteSession(id: string): Promise<void> {
     return this.request<void>('DELETE', `/v1/agent/sessions/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * Run the agent loop for a session with a task.
+   * POST /v1/agent/sessions/{id}/run {"task": "..."}.
+   * Errors: 404 unknown/other-owner session, 503 agent LLM not
+   * configured, 422 run failed — all surface as CortexEnvError.
+   */
+  runSession(sessionId: string, task: string): Promise<SessionRunResult> {
+    return this.request<SessionRunResult>(
+      'POST',
+      `/v1/agent/sessions/${encodeURIComponent(sessionId)}/run`,
+      { task },
+    );
   }
 }

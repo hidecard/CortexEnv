@@ -18,8 +18,6 @@ pub mod otel;
 pub mod quota;
 /// Secret redaction for server logs, audit details, and errors (Phase 6).
 pub mod redact;
-/// Stateful agent sessions: durable conversation + tool state (Phase 14).
-pub mod sessions;
 
 use axum::{
     extract::{
@@ -60,7 +58,8 @@ use crate::durable::{
     DEFAULT_JOB_RETENTION_DAYS, SCHEMA_VERSION,
 };
 use crate::quota::{configured_daily_limit, DurableQuota};
-use crate::sessions::{AgentSession, FileSessionStore, MemorySessionStore, SessionStore};
+use sandbox_agent::sessions::{SessionRunError, SessionRunner};
+use sandbox_common::sessions::{AgentSession, FileSessionStore, MemorySessionStore, SessionStore};
 use subtle::ConstantTimeEq;
 use tower_governor::{
     governor::GovernorConfigBuilder, key_extractor::GlobalKeyExtractor, GovernorLayer,
@@ -134,6 +133,11 @@ pub struct AppState {
     /// Stateful agent sessions (Phase 14): durable conversation + tool
     /// state. File-backed when a data directory is configured.
     pub sessions: Arc<dyn SessionStore>,
+    /// Agent session runner (Phase 15): the ReAct loop behind
+    /// `POST /v1/agent/sessions/:id/run`. `None` when no LLM is
+    /// configured from the environment — the run endpoint then fails
+    /// closed with 503 while session CRUD keeps working.
+    pub session_runner: Option<Arc<dyn SessionRunner>>,
     /// Bounds request rate for each authenticated principal.
     principal_request_rate_limiter: Arc<PrincipalRequestRateLimiter>,
     /// Append-only audit log.
@@ -934,6 +938,34 @@ fn router_with_options(
             None => Arc::new(Vec::new()),
         };
     let (job_tx, job_rx) = mpsc::channel::<Uuid>(queue_capacity.clamp(1, 10_000));
+    // Agent session runner (Phase 15): the ReAct loop, wired only when
+    // an LLM is configured from the environment
+    // (`CORTEXENV_LLM_BASE_URL` / `CORTEXENV_LLM_API_KEY` /
+    // `CORTEXENV_LLM_MODEL`). No configuration means the run endpoint
+    // fails closed with 503; session CRUD is unaffected. The runner
+    // executes code through the same sandboxed runtime as the CLI
+    // (`RuntimeTool`), bounded by the agent budgets, not the daily
+    // execution quota.
+    let session_runner: Option<Arc<dyn SessionRunner>> =
+        match sandbox_agent::config::ModelConfig::from_env() {
+            Ok(config) => match sandbox_agent::llm::OpenAiCompatibleClient::from_config(&config) {
+                Ok(model) => Some(Arc::new(sandbox_agent::react::ReActAgent::new(
+                    model,
+                    sandbox_agent::RuntimeTool::new(Arc::clone(&runtime)),
+                    sandbox_agent::react::ReActConfig::default().with_model(config.model.clone()),
+                ))),
+                Err(error) => {
+                    tracing::warn!(%error, "agent LLM client could not be built; session runs will return 503");
+                    None
+                }
+            },
+            Err(_) => {
+                tracing::info!(
+                    "agent LLM is not configured (CORTEXENV_LLM_*); session runs will return 503"
+                );
+                None
+            }
+        };
     let state = AppState {
         runtime,
         jobs: Arc::clone(&jobs),
@@ -958,6 +990,7 @@ fn router_with_options(
         daily_principal_limit,
         daily_org_limit,
         sessions,
+        session_runner,
         principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
             principal_request_rate,
             DEFAULT_MAX_PRINCIPAL_BUCKETS,
@@ -999,6 +1032,13 @@ fn router_with_options(
         spawn_retention_sweeper(Arc::clone(&state));
         requeue_queued_jobs(&state);
     }
+    router_from_state(state)
+}
+
+/// Build the router (routes + middleware) around an already-built
+/// state. Tests use this to inject a fake agent session runner;
+/// production goes through `router_with_options`.
+fn router_from_state(state: Arc<AppState>) -> (Router, Arc<AppState>) {
     let rate_limit = GovernorConfigBuilder::default()
         .per_second(10)
         .burst_size(20)
@@ -1030,6 +1070,7 @@ fn router_with_options(
             "/v1/agent/sessions/:id",
             get(get_agent_session).delete(delete_agent_session),
         )
+        .route("/v1/agent/sessions/:id/run", post(run_agent_session))
         .route("/v1/stream", get(stream))
         .layer(RequestBodyLimitLayer::new(MAX_REQUEST_BYTES))
         // Trace middleware runs inside the request-id layers (earlier
@@ -1532,9 +1573,8 @@ async fn get_quota(
 }
 
 /// Create an agent session (Phase 14). The session starts empty; runs
-/// happen through the agent API or the CLI (`cortexenv agent session
-/// run`) — there is deliberately no HTTP run endpoint in this round
-/// (see `sessions.rs`).
+/// happen through `POST /v1/agent/sessions/:id/run` (Phase 15), the
+/// agent Rust API, or the CLI (`cortexenv agent session run`).
 async fn create_agent_session(
     State(state): State<AppState>,
     Extension(principal): Extension<Option<Principal>>,
@@ -1609,6 +1649,100 @@ async fn delete_agent_session(
     }
     state.sessions.delete(&id);
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Run one task inside an agent session (Phase 15).
+///
+/// The ReAct loop resumes the session's conversation history and tool
+/// steps, then persists the updated session — including partial
+/// progress when the run fails. The same visibility rule as get: a
+/// principal that may not see the session gets 404, not 403.
+///
+/// - 400: the task is empty or larger than 16 KiB.
+/// - 404: unknown session, or another principal's session.
+/// - 422: the run failed (budget exhausted, model/tool error). The
+///   session was still persisted with `Failed` status and the new
+///   messages/steps, so it can be resumed again.
+/// - 503: no LLM is configured from the environment
+///   (`CORTEXENV_LLM_*`); session CRUD is unaffected.
+///
+/// Executions inside a run are bounded by the agent budgets, not the
+/// durable daily quota, and run through the same sandboxed runtime as
+/// the CLI. The run itself is audit-logged.
+async fn run_agent_session(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Value>, (StatusCode, String)> {
+    let session = state
+        .sessions
+        .get(&id)
+        .ok_or((StatusCode::NOT_FOUND, "session not found".to_string()))?;
+    let visible = principal
+        .as_ref()
+        .map(|principal| principal.can_see(session.owner.as_deref()))
+        .unwrap_or(true);
+    if !visible {
+        return Err((StatusCode::NOT_FOUND, "session not found".to_string()));
+    }
+    let task = payload
+        .get("task")
+        .and_then(|value| value.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if task.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "task must not be empty".to_string(),
+        ));
+    }
+    if task.len() > 16 * 1024 {
+        return Err((StatusCode::BAD_REQUEST, "task exceeds 16 KiB".to_string()));
+    }
+    let runner = state.session_runner.clone().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agent LLM is not configured (CORTEXENV_LLM_*)".to_string(),
+    ))?;
+    let outcome = runner
+        .run(&*state.sessions, id, &task)
+        .await
+        .map_err(|error| match error {
+            SessionRunError::NotFound => (StatusCode::NOT_FOUND, "session not found".to_string()),
+            SessionRunError::Store(message) => (StatusCode::INTERNAL_SERVER_ERROR, message),
+            SessionRunError::React(error) => (StatusCode::UNPROCESSABLE_ENTITY, error.to_string()),
+        })?;
+    let session = state.sessions.get(&id).ok_or((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "session disappeared after run".to_string(),
+    ))?;
+    state.record_audit(
+        principal
+            .as_ref()
+            .map(|principal| principal.id.as_str())
+            .unwrap_or("anonymous"),
+        principal
+            .as_ref()
+            .and_then(|principal| principal.org.as_deref()),
+        audit_kinds::AGENT_SESSION_RUN,
+        Some(id),
+        None,
+        Some(format!(
+            "iterations={} model_calls={} tokens_estimated={} partial={}",
+            outcome.iterations, outcome.model_calls, outcome.tokens_estimated, outcome.partial
+        )),
+    );
+    Ok(Json(serde_json::json!({
+        "session": session,
+        "answer": outcome.answer,
+        "iterations": outcome.iterations,
+        "repairs": outcome.repairs,
+        "model_calls": outcome.model_calls,
+        "tokens_estimated": outcome.tokens_estimated,
+        "partial": outcome.partial,
+        "is_final": outcome.is_final(),
+    })))
 }
 
 async fn execute(
@@ -2742,6 +2876,7 @@ mod tests {
             daily_principal_limit: 0,
             daily_org_limit: 0,
             sessions: Arc::new(MemorySessionStore::new()),
+            session_runner: None,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
                 PrincipalRequestRateConfig {
                     requests_per_second: 10,
@@ -2786,6 +2921,7 @@ mod tests {
             daily_principal_limit: 1,
             daily_org_limit: 0,
             sessions: Arc::new(MemorySessionStore::new()),
+            session_runner: None,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
                 PrincipalRequestRateConfig {
                     requests_per_second: 100,
@@ -3670,6 +3806,420 @@ mod tests {
         assert_eq!(status, StatusCode::NO_CONTENT);
     }
 
+    /// Build a test `AppState` with an injectable agent session runner
+    /// (Phase 15). `None` means no LLM is configured (run → 503).
+    fn run_test_state(
+        runner: Option<Arc<dyn SessionRunner>>,
+        jwt_secret: Option<String>,
+    ) -> AppState {
+        let (_job_tx, _job_rx) = mpsc::channel::<Uuid>(8);
+        AppState {
+            runtime: Arc::new(Runtime::default()),
+            jobs: Arc::new(JobStore::new_memory(10)),
+            job_tx: _job_tx,
+            queue_depth: Arc::new(AtomicUsize::new(0)),
+            queue_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            running: Arc::new(DashMap::new()),
+            held_permits: Arc::new(DashMap::new()),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            drain_notify: Arc::new(Notify::new()),
+            api_key: None,
+            jwt_secret: jwt_secret.map(Arc::new),
+            metrics: Arc::new(ApiMetrics::default()),
+            execution_slots: Arc::new(Semaphore::new(4)),
+            principal_execution_quota: Arc::new(PrincipalExecutionQuota::new(10)),
+            quota_usage: Arc::new(DurableQuota::new_memory()),
+            daily_principal_limit: 0,
+            daily_org_limit: 0,
+            sessions: Arc::new(MemorySessionStore::new()),
+            session_runner: runner,
+            principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
+                PrincipalRequestRateConfig {
+                    requests_per_second: 100,
+                    burst: 100,
+                },
+                10,
+                Duration::from_secs(60),
+                Duration::from_secs(1),
+            )),
+            audit: Arc::new(AuditLog::new_memory()),
+            approvals: Arc::new(ApprovalStore::new()),
+            require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            principals: Arc::new(Vec::new()),
+            seen_principals: Arc::new(dashmap::DashSet::new()),
+        }
+    }
+
+    /// A `SessionRunner` that never touches a model: it records the task
+    /// in the session and answers with a canned string. It pins the HTTP
+    /// layer (auth, validation, persistence, response shape) without the
+    /// ReAct loop; the real loop is covered by the end-to-end test below.
+    struct FakeRunner {
+        answer: String,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionRunner for FakeRunner {
+        async fn run(
+            &self,
+            store: &dyn SessionStore,
+            session_id: Uuid,
+            task: &str,
+        ) -> Result<sandbox_agent::react::AgentOutcome, SessionRunError> {
+            let mut session = store.get(&session_id).ok_or(SessionRunError::NotFound)?;
+            session
+                .messages
+                .push(sandbox_common::chat::ChatMessage::user(task));
+            session.status = sandbox_common::sessions::SessionStatus::Completed;
+            session.last_answer = Some(self.answer.clone());
+            session.updated_at = chrono::Utc::now();
+            store
+                .save(&session)
+                .map_err(|error| SessionRunError::Store(error.to_string()))?;
+            Ok(sandbox_agent::react::AgentOutcome {
+                answer: self.answer.clone(),
+                iterations: 0,
+                last_execution: None,
+                steps: Vec::new(),
+                repairs: 0,
+                model_calls: 1,
+                tokens_estimated: 10,
+                partial: false,
+                metadata: sandbox_agent::config::RunMetadata::for_task(task, "fake"),
+                verdict: sandbox_agent::correctness::AnalysisVerdict::from_answer(
+                    &self.answer,
+                    None,
+                ),
+                final_approval: None,
+            })
+        }
+    }
+
+    /// Canned chat model for the real-loop end-to-end test.
+    struct MockModel {
+        replies: std::sync::Mutex<std::collections::VecDeque<sandbox_agent::llm::ChatMessage>>,
+    }
+
+    #[async_trait::async_trait]
+    impl sandbox_agent::llm::ChatModel for MockModel {
+        async fn complete(
+            &self,
+            _messages: &[sandbox_agent::llm::ChatMessage],
+        ) -> Result<sandbox_agent::llm::ChatMessage, sandbox_agent::llm::LlmError> {
+            self.replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(sandbox_agent::llm::LlmError::InvalidResponse)
+        }
+    }
+
+    /// Canned execution tool for the real-loop end-to-end test.
+    struct MockTool {
+        results: std::sync::Mutex<std::collections::VecDeque<ExecutionResult>>,
+    }
+
+    #[async_trait::async_trait]
+    impl sandbox_agent::ExecuteCode for MockTool {
+        async fn execute(
+            &self,
+            _request: ExecutionRequest,
+        ) -> Result<ExecutionResult, SandboxError> {
+            self.results
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or(SandboxError::Internal)
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_session_run_without_runner_is_503_and_leaves_session_intact() {
+        // Deterministic without env: the state is built directly with no
+        // runner, so CORTEXENV_LLM_* cannot change the outcome.
+        let state = run_test_state(None, None);
+        let (app, _) = router_from_state(Arc::new(state));
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            None,
+            Some(serde_json::json!({"title": "No LLM"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/v1/agent/sessions/{id}/run"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"task": "Say hi."}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(
+            text.contains("not configured"),
+            "503 must say the LLM is not configured: {text}"
+        );
+        // The session is untouched by the failed run.
+        let (status, fetched) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["status"], "active");
+    }
+
+    #[tokio::test]
+    async fn agent_session_run_validates_task_and_session() {
+        let state = run_test_state(Some(Arc::new(FakeRunner { answer: "x".into() })), None);
+        let (app, _) = router_from_state(Arc::new(state));
+        // Unknown session → 404.
+        let (status, _) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{}/run", Uuid::new_v4()),
+            None,
+            Some(serde_json::json!({"task": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            None,
+            Some(serde_json::json!({"title": "Validation"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+        // Empty task → 400.
+        let (status, _) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            None,
+            Some(serde_json::json!({"task": "   "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Oversize task → 400.
+        let (status, _) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            None,
+            Some(serde_json::json!({"task": "x".repeat(17 * 1024)})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn agent_session_run_executes_via_injected_runner_and_persists() {
+        let state = run_test_state(
+            Some(Arc::new(FakeRunner {
+                answer: "fake answer.".into(),
+            })),
+            None,
+        );
+        let (app, state) = router_from_state(Arc::new(state));
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            None,
+            Some(serde_json::json!({"title": "Runner test"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+        let (status, ran) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            None,
+            Some(serde_json::json!({"task": "Do the thing."})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ran["answer"], "fake answer.");
+        assert_eq!(ran["iterations"], 0);
+        assert_eq!(ran["model_calls"], 1);
+        assert_eq!(ran["is_final"], false);
+        assert_eq!(ran["session"]["status"], "completed");
+        assert_eq!(ran["session"]["last_answer"], "fake answer.");
+        assert!(
+            ran["session"]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["content"].as_str().unwrap().contains("Do the thing.")),
+            "run must persist the task in the session: {ran}"
+        );
+        // GET shows the persisted state, and the run was audit-logged.
+        let (status, fetched) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["status"], "completed");
+        assert_eq!(fetched["last_answer"], "fake answer.");
+        let (events, _) = state.audit.read(100, None);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.event == audit_kinds::AGENT_SESSION_RUN),
+            "run must append an agent.session.run audit event"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_session_run_end_to_end_with_real_react_loop() {
+        let model = MockModel {
+            replies: std::sync::Mutex::new(std::collections::VecDeque::from([
+                sandbox_agent::llm::ChatMessage::assistant(
+                    r#"{"action":"execute","language":"python","code":"print('total: 42')"}"#,
+                ),
+                sandbox_agent::llm::ChatMessage::assistant(
+                    r#"{"action":"final","answer":"total: 42."}"#,
+                ),
+            ])),
+        };
+        let tool = MockTool {
+            results: std::sync::Mutex::new(std::collections::VecDeque::from([ExecutionResult {
+                id: Uuid::new_v4(),
+                exit_code: Some(0),
+                stdout: "total: 42\n".into(),
+                stderr: String::new(),
+                timed_out: false,
+                duration_ms: 7,
+                completed_at: chrono::Utc::now(),
+                artifacts: Vec::new(),
+            }])),
+        };
+        let agent = sandbox_agent::react::ReActAgent::new(
+            model,
+            tool,
+            sandbox_agent::react::ReActConfig::new(2).unwrap(),
+        );
+        let state = run_test_state(Some(Arc::new(agent)), None);
+        let (app, _) = router_from_state(Arc::new(state));
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            None,
+            Some(serde_json::json!({"title": "Real loop"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+        let (status, ran) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            None,
+            Some(serde_json::json!({"task": "Sum the sales column."})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ran["answer"], "total: 42.");
+        assert_eq!(ran["iterations"], 1);
+        assert_eq!(ran["session"]["status"], "completed");
+        assert_eq!(ran["session"]["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(ran["session"]["executions_total"], 1);
+        assert_eq!(ran["session"]["model_calls_total"], 2);
+        // A second run with the mock model exhausted fails with 422 — and
+        // the session keeps the first run's progress with Failed status.
+        let (status, _) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            None,
+            Some(serde_json::json!({"task": "Again?"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        let (status, fetched) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{id}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(fetched["status"], "failed");
+        assert_eq!(fetched["steps"].as_array().unwrap().len(), 1);
+        assert_eq!(fetched["executions_total"], 1);
+    }
+
+    #[tokio::test]
+    async fn agent_session_run_is_owner_scoped_between_jwt_principals() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let bob = mint_jwt("bob", &[], secret);
+        let state = run_test_state(
+            Some(Arc::new(FakeRunner {
+                answer: "alice only".into(),
+            })),
+            Some(secret.to_string()),
+        );
+        let (app, _) = router_from_state(Arc::new(state));
+        let (status, created) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions".to_string(),
+            Some(&alice),
+            Some(serde_json::json!({"title": "Alice"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let id = created["id"].as_str().unwrap().to_string();
+        // Bob cannot run Alice's session (404, not 403).
+        let (status, _) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            Some(&bob),
+            Some(serde_json::json!({"task": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // Alice can.
+        let (status, ran) = session_request(
+            app.clone(),
+            "POST",
+            format!("/v1/agent/sessions/{id}/run"),
+            Some(&alice),
+            Some(serde_json::json!({"task": "hi"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(ran["answer"], "alice only");
+    }
+
     #[tokio::test]
     async fn async_execution_quota_is_per_jwt_subject_and_releases_on_completion() {
         #[derive(Serialize)]
@@ -3858,6 +4408,42 @@ mod tests {
             post_json(app.clone(), "/v1/execute", body).await,
             StatusCode::BAD_REQUEST
         );
+        // Unknown language, v1 contract: the error names the supported
+        // runtimes instead of a bare 400 (Phase 15, TODO 144).
+        let body = serde_json::json!({
+            "schema_version": "v1",
+            "id": Uuid::new_v4(),
+            "runtime": "ruby",
+            "code": "puts 1",
+            "target": "local"
+        })
+        .to_string();
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let text = String::from_utf8(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        for runtime in ["wasm", "javascript", "python"] {
+            assert!(
+                text.contains(runtime),
+                "unknown-runtime error must name supported runtimes: {text}"
+            );
+        }
         // Malformed JSON.
         let status = post_json(app.clone(), "/v1/execute", "{not json".into()).await;
         assert!(
@@ -4113,6 +4699,7 @@ mod tests {
             daily_principal_limit: 0,
             daily_org_limit: 0,
             sessions: Arc::new(MemorySessionStore::new()),
+            session_runner: None,
             principal_request_rate_limiter: Arc::new(PrincipalRequestRateLimiter::new(
                 PrincipalRequestRateConfig {
                     requests_per_second: 100,

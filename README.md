@@ -160,7 +160,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-Current results (this round, Linux VM): **249 passed, 0 failed, 1 ignored** across the workspace (`sandbox-api` 64, `sandbox-runtime` 57, `sandbox-agent` 51, `sandbox-core` 28, `sandbox-mcp` 16 unit + 1 integration, `sandbox-common` 14, `sandbox-supervisor` 8, `sandbox-js-helper` 5, `sandbox-wasm-helper` 5). The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, compile/startup/shutdown timeouts, and agent behavior. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
+Current results (this round, Linux VM): **285 passed, 0 failed, 1 ignored** across the workspace (`sandbox-api` 82, `sandbox-runtime` 64, `sandbox-agent` 55, `sandbox-core` 28, `sandbox-mcp` 16 unit + 1 integration, `sandbox-common` 21, `sandbox-supervisor` 8, `sandbox-js-helper` 5, `sandbox-wasm-helper` 5). The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, compile/startup/shutdown timeouts, agent behavior, and agent-session runs over HTTP. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
 
 Other suites:
 
@@ -168,6 +168,8 @@ Other suites:
 cd web && npm test                 # 62 Vitest tests, all passing
 cd sdks/python && python3 -m unittest discover -s tests -v   # 31 tests: 30 pass, 1 skipped (live smoke)
 cd sdks/typescript && npm test     # 31 tests, all passing; npm run typecheck is clean
+cd extensions/vscode && npm test   # tsc clean + 13 smoke + 15 glue checks (stubbed vscode API)
+cd integrations/jupyter && python -m unittest discover -s tests  # 17 tests, incl. real-kernel stateful-cell e2e
 bash scripts/pilot-gate.sh         # 7 gates for the trusted pilot (fmt, full suite, adversarial subset, backup/restore, audit-chain verify, web, restricted-mode run)
 ```
 

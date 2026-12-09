@@ -19,6 +19,7 @@
 //! Do not use this adapter as protection against hostile code.
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+use crate::python_env::PythonEnvTemplate;
 use nix::{
     errno::Errno,
     sys::signal::{kill, killpg, Signal},
@@ -196,7 +197,13 @@ async fn execute_with_options(
     let stdout_for_run = Arc::clone(&stdout_capture);
     let stderr_for_run = Arc::clone(&stderr_capture);
     let code = request.code.clone();
-    let interpreter = python_executable();
+    // Python environment template (Phase 15, TODO 133/134): the
+    // interpreter and its flags come from the template
+    // (`CORTEXENV_PYTHON_ENV_TEMPLATE` file when set, else the
+    // stdlib-only default). An invalid template fails the execution
+    // instead of running with weakened isolation.
+    let template = PythonEnvTemplate::load()?;
+    let interpreter = template.effective_interpreter();
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     let admission = if let Some(root) = cgroup_root {
         ExecutionAdmission::Prepared(ChildSupervisor.prepare(
@@ -240,6 +247,7 @@ async fn execute_with_options(
                 &limits,
                 &workspace_path,
                 require_pivot,
+                &template,
             );
             #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
             command.process_group(0);
@@ -254,6 +262,11 @@ async fn execute_with_options(
                 .env_clear()
                 .env("PYTHONIOENCODING", "utf-8")
                 .kill_on_drop(true);
+            // Template env passthrough happens after the clear, so only
+            // allowlisted variables reach the child.
+            for (name, value) in template.passthrough_env() {
+                command.env(name, value);
+            }
 
             let mut child = command.spawn().map_err(|error| {
                 SandboxError::Runtime(format!("could not start Python: {error}"))
@@ -497,6 +510,7 @@ fn python_command(
     limits: &ResourceLimits,
     workspace: &Path,
     require_pivot: bool,
+    template: &PythonEnvTemplate,
 ) -> Command {
     if let Some(supervisor) = supervisor {
         // Native supervisor path: the helper forks the child into fresh
@@ -525,7 +539,7 @@ fn python_command(
         if let Some(procs) = cgroup_procs {
             command.arg("--cgroup-procs").arg(procs);
         }
-        command.args(["--", "-I", "-S", "-"]);
+        command.args(std::iter::once("--").chain(template.args.iter().map(String::as_str)));
         return command;
     }
     let launch_program = if wait_for_cgroup {
@@ -541,7 +555,7 @@ fn python_command(
     } else {
         Command::new(launch_program)
     };
-    command.args(["-I", "-S", "-"]);
+    command.args(template.args.iter().map(String::as_str));
     command
 }
 
@@ -554,9 +568,10 @@ fn python_command(
     _limits: &ResourceLimits,
     _workspace: &Path,
     _require_pivot: bool,
+    template: &PythonEnvTemplate,
 ) -> Command {
     let mut command = Command::new(interpreter);
-    command.args(["-I", "-S", "-"]);
+    command.args(template.args.iter().map(String::as_str));
     command
 }
 
@@ -718,6 +733,17 @@ async fn wait_child_supervised(
     child.wait().await
 }
 
+/// Bytes one output stream may deliver past the capture limit before
+/// the drain stops reading it (Phase 15 backpressure, TODO 116).
+/// Past this point the child blocks on the OS pipe instead of the API
+/// copying and discarding its output until the deadline; the execution
+/// still ends at its deadline (timeout kill). Finite floods below the
+/// margin complete normally with truncated output (see
+/// `supervised_output_flood_is_truncated`). The capture itself stays
+/// bounded by `output_bytes` throughout, so a flooder can never grow
+/// API memory — only a bounded margin of CPU is spent discarding.
+const OUTPUT_FLOOD_MARGIN_BYTES: usize = 1024 * 1024;
+
 async fn drain_stream<R>(
     mut stream: R,
     capture: Arc<Mutex<Vec<u8>>>,
@@ -727,16 +753,27 @@ where
     R: AsyncRead + Unpin,
 {
     let mut buffer = [0_u8; 8192];
+    let mut delivered: usize = 0;
     loop {
         let count = stream.read(&mut buffer).await?;
         if count == 0 {
             return Ok(());
         }
+        delivered = delivered.saturating_add(count);
         let mut captured = capture
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let remaining = limit.saturating_sub(captured.len());
         captured.extend_from_slice(&buffer[..count.min(remaining)]);
+        drop(captured);
+        if delivered > limit.saturating_add(OUTPUT_FLOOD_MARGIN_BYTES) {
+            tracing::warn!(
+                delivered,
+                limit,
+                "output flood: stopping drain, child now throttled by the pipe until its deadline"
+            );
+            return Ok(());
+        }
     }
 }
 
@@ -1511,6 +1548,7 @@ mod tests {
             &ResourceLimits::default(),
             Path::new("/tmp"),
             false,
+            &PythonEnvTemplate::default(),
         );
         command
             .process_group(0)
@@ -1674,6 +1712,53 @@ mod tests {
         let result = execute(&request).await.unwrap();
         assert_eq!(result.stdout, "x".repeat(32));
         assert_eq!(result.stderr, "y".repeat(32));
+    }
+
+    /// An infinite reader must not keep the drain copying forever: the
+    /// drain stops after `limit + OUTPUT_FLOOD_MARGIN_BYTES` and the
+    /// capture stays at the limit (backpressure, TODO 116).
+    #[tokio::test]
+    async fn drain_stream_stops_after_flood_margin() {
+        use std::{
+            pin::Pin,
+            task::{Context, Poll},
+        };
+        use tokio::io::ReadBuf;
+
+        struct FloodReader {
+            served: usize,
+        }
+
+        impl AsyncRead for FloodReader {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                let chunk = [b'x'; 8192];
+                let count = chunk.len().min(buf.remaining());
+                buf.put_slice(&chunk[..count]);
+                self.served += count;
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let capture = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = FloodReader { served: 0 };
+        drain_stream(&mut reader, Arc::clone(&capture), 32)
+            .await
+            .unwrap();
+        assert!(
+            reader.served > 32 + OUTPUT_FLOOD_MARGIN_BYTES,
+            "drain must read past the margin before stopping: {}",
+            reader.served
+        );
+        assert!(
+            reader.served <= 32 + OUTPUT_FLOOD_MARGIN_BYTES + 8192,
+            "drain must stop promptly after the margin: {}",
+            reader.served
+        );
+        assert_eq!(capture.lock().unwrap().len(), 32);
     }
 
     #[tokio::test]
