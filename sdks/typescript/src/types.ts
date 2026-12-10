@@ -16,7 +16,7 @@
 //   Python adapters reject anything other than "deny" (400). The client
 //   always sends "deny".
 
-export type Runtime = "wasm" | "javascript" | "python";
+export type Runtime = "wasm" | "javascript" | "python" | "shell";
 
 /**
  * Network policy. The contract also has an allowlist variant, but its wire

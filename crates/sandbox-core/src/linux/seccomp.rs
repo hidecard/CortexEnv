@@ -7,10 +7,11 @@
 //!
 //! The allowlists are deliberately conservative. The Python profile is
 //! wired into the native child supervisor, the WASM profile is wired
-//! into the same supervisor for the `cortexenv-wasm-helper` binary, and
-//! the JavaScript profile is wired into the same supervisor for the
-//! `cortexenv-js-helper` binary; all three profiles are installed by a
-//! launch path.
+//! into the same supervisor for the `cortexenv-wasm-helper` binary, the
+//! JavaScript profile is wired into the same supervisor for the
+//! `cortexenv-js-helper` binary, and the Shell profile is wired into
+//! the same supervisor for the `bash` child; all four profiles are
+//! installed by a launch path.
 //! Network syscalls (`socket`, `connect`, `bind`, `listen`, `accept`,
 //! `sendto`, `recvfrom`, …) are denied in every profile, so
 //! `NetworkPolicy::Deny` is enforced by the kernel, not just by convention.
@@ -37,6 +38,13 @@ pub enum SeccompProfile {
     /// Allowlist for the Python child supervisor. This is the only profile
     /// installed by a launch path.
     Python,
+    /// Allowlist for the Shell child supervisor (`bash`): the base list
+    /// plus the same process-spawning syscalls as Python, because bash
+    /// is also a process-spawning interpreter (every external command
+    /// is a fork + execve). It is a separate profile so the supervisor
+    /// selects it by name and future tightening can diverge it from
+    /// Python without touching the Python profile.
+    Shell,
 }
 
 /// Compile and install the selected profile on the calling thread.
@@ -249,6 +257,7 @@ fn profile_allowlist(profile: SeccompProfile) -> Vec<i64> {
         SeccompProfile::Wasm => wasm_allowlist(),
         SeccompProfile::JavaScript => javascript_allowlist(),
         SeccompProfile::Python => python_allowlist(),
+        SeccompProfile::Shell => shell_allowlist(),
     }
 }
 
@@ -280,6 +289,16 @@ fn python_allowlist() -> Vec<i64> {
         libc::SYS_clone3,
     ]);
     allowed
+}
+
+/// The Shell profile is the base allowlist plus the same
+/// process-spawning syscalls as Python: `bash -s` forks + execs every
+/// external command (`echo`, `grep`, pipelines, command substitution).
+/// Job-control syscalls (`setsid`, `setpgid`) stay denied — a script
+/// read from stdin never needs them — so a guest cannot escape its
+/// process group or take over a terminal.
+fn shell_allowlist() -> Vec<i64> {
+    python_allowlist()
 }
 
 fn compile_allowlist(allowed_syscalls: &[i64]) -> Result<BpfProgram, SandboxError> {
@@ -319,6 +338,7 @@ mod tests {
         assert!(compile_seccomp_profile(SeccompProfile::Wasm).is_ok());
         assert!(compile_seccomp_profile(SeccompProfile::JavaScript).is_ok());
         assert!(compile_seccomp_profile(SeccompProfile::Python).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::Shell).is_ok());
     }
 
     #[test]
@@ -331,6 +351,17 @@ mod tests {
             libc::SYS_clone3,
         ] {
             assert!(python.contains(&syscall));
+        }
+        // The Shell profile spawns processes exactly like Python (bash
+        // forks + execs every external command).
+        let shell = shell_allowlist();
+        for syscall in [
+            libc::SYS_execve,
+            libc::SYS_fork,
+            libc::SYS_clone,
+            libc::SYS_clone3,
+        ] {
+            assert!(shell.contains(&syscall));
         }
         assert!(!base_allowlist().contains(&libc::SYS_execve));
         assert!(!base_allowlist().contains(&libc::SYS_fork));
@@ -353,7 +384,11 @@ mod tests {
 
     #[test]
     fn no_profile_allows_network_or_privilege_syscalls() {
-        for allowed in [base_allowlist().to_vec(), python_allowlist()] {
+        for allowed in [
+            base_allowlist().to_vec(),
+            python_allowlist(),
+            shell_allowlist(),
+        ] {
             for syscall in [
                 libc::SYS_socket,
                 libc::SYS_connect,

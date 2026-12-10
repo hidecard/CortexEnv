@@ -1,0 +1,25 @@
+# CortexEnv — plain Kubernetes manifests (no Helm required)
+#
+# Apply in order (or all at once — objects reference each other only
+# by name, so order does not matter):
+#
+#   kubectl apply -f deploy/kubernetes/
+#
+# Prerequisites (see docs/kubernetes.md):
+# - A namespace-scoped cluster with an Ingress controller + a
+#   StorageClass for the PVC. The defaults use `standard`.
+# - Nodes must allow unprivileged user namespaces
+#   (kernel.unprivileged_userns_clone=1 on Debian/Ubuntu) or the
+#   supervisor fails closed in `restricted` mode.
+# - Secrets are NOT in this directory with real values: create them
+#   first (see secret.yaml header and docs/kubernetes.md).
+# - Single replica only: the durable job/audit store lives on the
+#   PVC, so scaling past 1 replica needs the multi-node item
+#   (TODO, deferred). The Deployment uses `Recreate` for that reason.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv

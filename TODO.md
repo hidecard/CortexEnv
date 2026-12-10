@@ -378,7 +378,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 
 ## Runtime expansion
 - [ ] JavaScript/TypeScript
-- [ ] Shell/Bash
+- [x] Shell/Bash — Phase 20: `Language::Shell` (`crates/sandbox-common`), `crates/sandbox-runtime/src/shell.rs` (`bash --noprofile --norc -s` on stdin, `CORTEXENV_SHELL` override, non-bash shells get plain `-s`, cleared env except `PATH=/usr/bin:/bin`), Shell seccomp allowlist (`crates/sandbox-core/src/linux/seccomp.rs`, Python's set as a separate named profile), supervisor `--seccomp-profile shell` pre-exec, `restricted` mode allows Shell, shared child machinery extracted to `crates/sandbox-runtime/src/child.rs` (Python + Shell share one runner); 9 new runtime tests incl. supervised echo/pipes/substitution, `/dev/tcp` EPERM denial, restricted-mode dispatch, artifact collection; wired into openapi, web/TS/Python SDKs, MCP server, agent prompt, README, `docs/runtime-profiles.md`; workspace 319 passed, pilot gate 7/7
 - [ ] R/Julia
 - [ ] C/C++/Rust/Go build profiles
 - [x] Notebook execution — Phase 14/15: `integrations/jupyter/` ipykernel `CortexEnvKernel`, cells via `POST /v1/execute`, stateful cells (history replay, 64 cells / 64 KiB cap, `%reset`); 17 tests incl. 2 real-kernel end-to-end + live cell against the real server
@@ -387,7 +387,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 ## Deployment expansion
 - [ ] Multi-node worker pool
 - [ ] Redis and distributed queue
-- [ ] Kubernetes/Helm
+- [x] Kubernetes/Helm — Phase 20: `deploy/kubernetes/` (Namespace, ConfigMap, Secret templates, PVC 10Gi RWO, ServiceAccount with no Role, Deployment 1 replica Recreate uid 10001 non-root read-only-rootfs drop-ALL, ClusterIP Service, TLS Ingress, default-deny NetworkPolicy, PDB) + `deploy/helm/cortexenv/` chart (same objects, values for image/host/secrets/persistence/resources) + `scripts/validate-k8s.sh` (PyYAML parse + structural checks, secret-placeholder check, `helm lint`, `helm template` default + custom values) + `docs/kubernetes.md`; validated in VM (helm 3.17.3), NOT applied to a real cluster yet
 - [ ] Autoscaling
 - [ ] Terraform examples
 - [ ] Multi-region/data residency

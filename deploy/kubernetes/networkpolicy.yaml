@@ -1,0 +1,39 @@
+# Default-deny network policy for the API pods. The server in
+# `restricted` mode needs no egress at all (guests get no network, the
+# API calls no upstream service); DNS is allowed so the pod itself can
+# resolve names if a future config needs it, and ingress is allowed
+# only from the Ingress controller namespace. Tighten further by
+# removing the DNS egress rule if the deployment needs none.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: cortexenv-default-deny
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: cortexenv
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - port: 8080
+          protocol: TCP
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP

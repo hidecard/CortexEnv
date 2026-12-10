@@ -1,0 +1,96 @@
+# Runs as uid 10001, non-root, read-only root filesystem, no privilege
+# escalation, ALL capabilities dropped — NOT privileged. The supervisor
+# creates user/mount/PID/network namespaces as an unprivileged user,
+# so nodes must allow unprivileged user namespaces (see
+# docs/kubernetes.md). `Recreate` + 1 replica: the durable store is a
+# single ReadWriteOnce PVC (multi-node is a deferred item).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "cortexenv.name" . }}
+  namespace: {{ include "cortexenv.namespace" . }}
+  labels:
+    {{- include "cortexenv.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortexenv
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cortexenv
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/part-of: cortexenv
+    spec:
+      serviceAccountName: {{ include "cortexenv.name" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cortexenv
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "cortexenv.name" . }}-config
+            - secretRef:
+                name: {{ include "cortexenv.name" . }}-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: principals
+              mountPath: /config/principals.json
+              subPath: principals.json
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "cortexenv.name" . }}-data
+        - name: principals
+          secret:
+            secretName: {{ include "cortexenv.name" . }}-principals
+            defaultMode: 0o400
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi

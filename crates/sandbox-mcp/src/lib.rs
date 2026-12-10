@@ -607,8 +607,8 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             description: "Execute code synchronously and return the execution result (stdout, stderr, exit code, timed_out). Code runs inside the CortexEnv sandbox; network is denied.",
             input_schema: schema(
                 json!({
-                    "code": {"type": "string", "description": "Source code (Python/JavaScript) or hex-encoded WASM module bytes"},
-                    "runtime": {"type": "string", "enum": ["python", "javascript", "wasm"], "default": "python"},
+                    "code": {"type": "string", "description": "Source code (Python/JavaScript/Shell) or hex-encoded WASM module bytes"},
+                    "runtime": {"type": "string", "enum": ["python", "javascript", "wasm", "shell"], "default": "python"},
                     "mode": {"type": "string", "enum": ["analyze", "script"], "default": "analyze"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "default": 60000},
                     "cpu_quota_millis": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 1000},
@@ -627,7 +627,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
             input_schema: schema(
                 json!({
                     "code": {"type": "string"},
-                    "runtime": {"type": "string", "enum": ["python", "javascript", "wasm"], "default": "python"},
+                    "runtime": {"type": "string", "enum": ["python", "javascript", "wasm", "shell"], "default": "python"},
                     "mode": {"type": "string", "enum": ["analyze", "script"], "default": "analyze"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "default": 60000},
                     "cpu_quota_millis": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 1000},
@@ -780,7 +780,7 @@ fn runtime_arg(args: &Map<String, Value>) -> Result<&str, String> {
                 .as_str()
                 .ok_or_else(|| "argument runtime must be a string".to_string())?;
             match runtime {
-                "python" | "javascript" | "wasm" => Ok(runtime),
+                "python" | "javascript" | "wasm" | "shell" => Ok(runtime),
                 _ => Err(format!("unsupported runtime: {runtime}")),
             }
         }

@@ -70,15 +70,15 @@ pub struct SupervisorArgs {
     pub file_descriptors: u64,
     /// Optional `cgroup.procs` file to attach the child to before exec.
     pub cgroup_procs: Option<PathBuf>,
-    /// Runtime-specific seccomp allowlist. For the Python profile the
-    /// supervisor installs it in the child before exec (the profile
-    /// allows `execve`, which the exec needs). For the WASM/JavaScript
-    /// profiles the supervisor does NOT install it before exec — those
-    /// profiles deny `execve`, so installing them first would make the
-    /// exec itself fail (EPERM, exit 77) — and the helper binary
-    /// installs its own profile right after exec, before running any
-    /// guest code. Defaults to the Python profile. Linux only: the
-    /// seccomp profile type does not exist off Linux, and the
+    /// Runtime-specific seccomp allowlist. For the Python and Shell
+    /// profiles the supervisor installs it in the child before exec
+    /// (both profiles allow `execve`, which the exec needs). For the
+    /// WASM/JavaScript profiles the supervisor does NOT install it
+    /// before exec — those profiles deny `execve`, so installing them
+    /// first would make the exec itself fail (EPERM, exit 77) — and the
+    /// helper binary installs its own profile right after exec, before
+    /// running any guest code. Defaults to the Python profile. Linux
+    /// only: the seccomp profile type does not exist off Linux, and the
     /// supervisor refuses to run there anyway.
     #[cfg(target_os = "linux")]
     pub seccomp_profile: SeccompProfile,
@@ -96,7 +96,7 @@ fn usage() -> String {
     "usage: cortexenv-supervisor --workspace <path> --runtime-root <path> \
      --runtime <path> --memory-bytes <n> --timeout-ms <n> \
      --processes <n> --fds <n> [--cgroup-procs <path>] \
-     [--seccomp-profile wasm|python|javascript] [--require-pivot] [--check] \
+     [--seccomp-profile wasm|python|javascript|shell] [--require-pivot] [--check] \
      [-- <runtime args...>]"
         .to_string()
 }
@@ -151,13 +151,14 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
                         Some("wasm") => SeccompProfile::Wasm,
                         Some("python") => SeccompProfile::Python,
                         Some("javascript") => SeccompProfile::JavaScript,
+                        Some("shell") => SeccompProfile::Shell,
                         _ => return None,
                     };
                 }
                 #[cfg(not(target_os = "linux"))]
                 if !matches!(
                     value.as_deref(),
-                    Some("wasm") | Some("python") | Some("javascript")
+                    Some("wasm") | Some("python") | Some("javascript") | Some("shell")
                 ) {
                     return None;
                 }
@@ -631,14 +632,17 @@ mod linux {
     /// The grandchild: PID 1 in the new PID namespace. Harden, then exec.
     fn run_grandchild(args: &SupervisorArgs, limits: &ResourceLimits) -> ! {
         // The supervisor installs the seccomp filter before exec only
-        // for the Python profile: it allows `execve`, which the exec
-        // needs. The WASM/JavaScript profiles deny `execve`, so
+        // for the Python and Shell profiles: they allow `execve`, which
+        // the exec needs. The WASM/JavaScript profiles deny `execve`, so
         // installing them first would make the exec itself fail (EPERM,
         // exit 77); those helpers install their own profile right after
         // exec, before running any guest code (see the helper mains).
         let config = ChildIsolationConfig {
             seccomp_profile: args.seccomp_profile,
-            require_seccomp: matches!(args.seccomp_profile, SeccompProfile::Python),
+            require_seccomp: matches!(
+                args.seccomp_profile,
+                SeccompProfile::Python | SeccompProfile::Shell
+            ),
             ..ChildIsolationConfig::default()
         };
         let mounts = match harden_child_detailed(
@@ -853,6 +857,28 @@ mod tests {
         .unwrap();
         #[cfg(target_os = "linux")]
         assert_eq!(args.seccomp_profile, SeccompProfile::Wasm);
+        let shell_args = parse_args(arg_strings(&[
+            "cortexenv-supervisor",
+            "--workspace",
+            "/tmp/ws",
+            "--runtime-root",
+            "/usr",
+            "--runtime",
+            "/usr/bin/bash",
+            "--memory-bytes",
+            "134217728",
+            "--timeout-ms",
+            "5000",
+            "--processes",
+            "32",
+            "--fds",
+            "64",
+            "--seccomp-profile",
+            "shell",
+        ]))
+        .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(shell_args.seccomp_profile, SeccompProfile::Shell);
         assert!(parse_args(arg_strings(&[
             "cortexenv-supervisor",
             "--workspace",

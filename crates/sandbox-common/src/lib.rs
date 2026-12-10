@@ -25,6 +25,9 @@ pub enum Language {
     JavaScript,
     /// Python source executed by a child interpreter process.
     Python,
+    /// POSIX shell source executed by a child `bash` process
+    /// (Phase 20, deferred backlog Shell/Bash).
+    Shell,
 }
 
 impl fmt::Display for Language {
@@ -33,6 +36,7 @@ impl fmt::Display for Language {
             Self::Wasm => "wasm",
             Self::JavaScript => "javascript",
             Self::Python => "python",
+            Self::Shell => "shell",
         })
     }
 }

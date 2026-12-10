@@ -1,0 +1,15 @@
+apiVersion: v2
+name: cortexenv
+description: CortexEnv — sandboxed code-execution API (single-node, restricted mode)
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/hidecard/CortexEnv
+sources:
+  - https://github.com/hidecard/CortexEnv
+maintainers:
+  - name: CortexEnv
+keywords:
+  - sandbox
+  - code-execution
+  - wasmtime

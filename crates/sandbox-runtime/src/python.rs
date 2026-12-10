@@ -18,35 +18,22 @@
 //! opt-in, [`NetworkPolicy::Deny`] is not enforced by the host.
 //! Do not use this adapter as protection against hostile code.
 
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+/// The Python environment template is platform-independent
+/// configuration (interpreter, flags, env allowlist); it must NOT be
+/// Linux-gated — the template is loaded and honoured on every target
+/// (Phase 20, CI run 48542147341: gating this import broke the Windows
+/// build with `PythonEnvTemplate` not in scope at python.rs:206/:572).
 use crate::python_env::PythonEnvTemplate;
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-use nix::{
-    errno::Errno,
-    sys::signal::{kill, killpg, Signal},
-    unistd::Pid,
-};
 use sandbox_common::{
     contract::{ArtifactManifestEntry, ArtifactRequest},
     ExecutionRequest, ExecutionResult, NetworkPolicy, ResourceLimits, SandboxError,
 };
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-use sandbox_core::linux::{ChildSupervisor, ChildSupervisorConfig, PreparedExecution};
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-use sandbox_core::security::SecurityMode;
-use sandbox_core::ExecutionWorkspace;
 use std::{
     ffi::OsString,
-    io,
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
-    sync::{Arc, Mutex},
-    time::Instant,
+    process::Stdio,
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    process::Command,
-};
+use tokio::process::Command;
 
 /// Run Python source in a fresh working directory using a supervised child process.
 ///
@@ -78,9 +65,9 @@ pub(crate) async fn execute_with_artifact_dir(
     artifact_dir: Option<&Path>,
 ) -> Result<ExecutionResult, SandboxError> {
     let cgroup_root = std::env::var_os("CORTEXENV_CGROUP_ROOT").map(PathBuf::from);
-    let use_linux_namespaces = configured_linux_sandbox()?;
+    let use_linux_namespaces = crate::child::configured_linux_sandbox()?;
     let supervisor = if use_linux_namespaces {
-        Some(resolve_supervisor_binary().ok_or(SandboxError::Isolation)?)
+        Some(crate::child::resolve_supervisor_binary().ok_or(SandboxError::Isolation)?)
     } else {
         None
     };
@@ -93,94 +80,12 @@ pub(crate) async fn execute_with_artifact_dir(
     .await
 }
 
-/// Whether the native Linux supervisor is available for `restricted` mode.
-///
-/// True only on Linux targets where the `cortexenv-supervisor` helper binary
-/// can be located. It does not prove the kernel will grant namespaces; that
-/// is checked at execution time and fails closed.
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-pub(crate) fn linux_supervisor_available() -> bool {
-    resolve_supervisor_binary().is_some()
-}
-
-/// Located supervisor binary path, when the helper can be found. The
-/// WASM adapter reuses this so both supervised runtimes resolve the
-/// same binary.
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-pub(crate) fn supervisor_binary() -> Option<PathBuf> {
-    resolve_supervisor_binary()
-}
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-pub(crate) fn linux_supervisor_available() -> bool {
-    false
-}
-
-/// Whether `restricted` mode may run Python right now: the Linux sandbox
-/// opt-in is set and the supervisor helper binary can be located. Anything
-/// else fails closed at the `Runtime::execute` gate.
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-pub(crate) fn linux_supervisor_enabled() -> bool {
-    configured_linux_sandbox().unwrap_or(false) && linux_supervisor_available()
-}
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-pub(crate) fn linux_supervisor_enabled() -> bool {
-    false
-}
-
-/// Locate the `cortexenv-supervisor` helper binary.
-///
-/// Order: `CORTEXENV_SUPERVISOR` (explicit path), the directory containing
-/// the current executable's parent (covers `target/debug/` next to the test
-/// binaries in `target/debug/deps/` and an installed `bin/` directory),
-/// then `PATH`.
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-fn resolve_supervisor_binary() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("CORTEXENV_SUPERVISOR") {
-        let path = PathBuf::from(path);
-        if path.is_file() {
-            return Some(path);
-        }
-        return None;
-    }
-    // Test binaries live under `target/debug/build/<crate>/<hash>/out/`
-    // (not `target/debug/deps/`), so a single parent hop never finds
-    // the supervisor next to them. Walk up from the executable: the
-    // `target/debug/` ancestor holds the freshly built supervisor.
-    // Deployed binaries sit next to their helpers, so the walk also
-    // covers `/usr/local/bin/` layouts.
-    if let Ok(current) = std::env::current_exe() {
-        let mut dir = current.parent().map(|path| path.to_path_buf());
-        for _ in 0..8 {
-            let Some(parent) = dir else { break };
-            let candidate = parent.join("cortexenv-supervisor");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-            dir = parent.parent().map(|path| path.to_path_buf());
-        }
-    }
-    let name = OsString::from("cortexenv-supervisor");
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path)
-            .map(|directory| directory.join(&name))
-            .find(|candidate| candidate.is_file())
-    })
-}
-
 async fn execute_with_options(
     request: &ExecutionRequest,
     cgroup_root: Option<&Path>,
     supervisor: Option<&Path>,
     artifact_dir: Option<&Path>,
 ) -> Result<ExecutionResult, SandboxError> {
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-    if supervisor.is_some() {
-        return Err(SandboxError::Isolation);
-    }
-    let supervisor_mode = supervisor.is_some();
-
     match &request.network {
         NetworkPolicy::Deny => {}
         _ => {
@@ -191,13 +96,6 @@ async fn execute_with_options(
         }
     }
 
-    let started = Instant::now();
-    let output_limit = request.limits.output_bytes;
-    let stdout_capture = Arc::new(Mutex::new(Vec::new()));
-    let stderr_capture = Arc::new(Mutex::new(Vec::new()));
-    let stdout_for_run = Arc::clone(&stdout_capture);
-    let stderr_for_run = Arc::clone(&stderr_capture);
-    let code = request.code.clone();
     // Python environment template (Phase 15, TODO 133/134): the
     // interpreter and its flags come from the template
     // (`CORTEXENV_PYTHON_ENV_TEMPLATE` file when set, else the
@@ -205,58 +103,26 @@ async fn execute_with_options(
     // instead of running with weakened isolation.
     let template = PythonEnvTemplate::load()?;
     let interpreter = template.effective_interpreter();
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-    let admission = if let Some(root) = cgroup_root {
-        ExecutionAdmission::Prepared(ChildSupervisor.prepare(
-            request,
-            &ChildSupervisorConfig {
-                cgroup_root: Some(root.to_path_buf()),
-                require_cgroup: true,
-            },
-        )?)
-    } else {
-        ExecutionAdmission::Workspace(ExecutionWorkspace::new()?)
-    };
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-    let admission = if cgroup_root.is_some() {
-        return Err(SandboxError::Isolation);
-    } else {
-        ExecutionAdmission::Workspace(ExecutionWorkspace::new()?)
-    };
-    let workspace_path = admission.workspace_path();
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-    let cgroup_procs = admission.cgroup_procs_path();
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-    let cgroup_procs: Option<PathBuf> = None;
-    let limits = request.limits.clone();
-    let artifact_requests = request.artifacts.clone();
-    let artifact_dir = artifact_dir.map(std::path::PathBuf::from);
-    // Restricted mode requires the pivot_root minimal rootfs: a kernel
-    // that refuses the pivot fails the execution instead of running
-    // Python over the visible host root.
-    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-    let require_pivot = matches!(SecurityMode::configured(), Ok(SecurityMode::Restricted));
-    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-    let require_pivot = false;
-    let execution =
-        async move {
+    crate::child::run_child_process(
+        request,
+        cgroup_root,
+        supervisor,
+        artifact_dir,
+        "Python",
+        |paths, limits| {
             let mut command = python_command(
                 interpreter,
-                admission.requires_attach(),
+                paths.requires_attach,
                 supervisor,
-                cgroup_procs.as_deref(),
-                &limits,
-                &workspace_path,
-                require_pivot,
+                paths.cgroup_procs.as_deref(),
+                limits,
+                &paths.workspace_path,
+                paths.require_pivot,
                 &template,
             );
-            #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-            command.process_group(0);
-            // The workspace path is moved into the child command; keep a
-            // copy so requested artifacts can be collected after exit.
-            let workspace_for_artifacts = workspace_path.clone();
+            // The workspace path is moved into the child command.
             command
-                .current_dir(workspace_path)
+                .current_dir(paths.workspace_path.clone())
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -268,155 +134,10 @@ async fn execute_with_options(
             for (name, value) in template.passthrough_env() {
                 command.env(name, value);
             }
-
-            let mut child = command.spawn().map_err(|error| {
-                SandboxError::Runtime(format!("could not start Python: {error}"))
-            })?;
-            let mut process_group = ProcessGroupGuard::new(child.id(), Some(admission))?;
-            // The supervisor attaches its own child to the cgroup and
-            // resumes it internally; only the legacy shell stop-gate needs
-            // the parent-side attach here.
-            #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-            if process_group.requires_attach() && !supervisor_mode {
-                wait_for_child_stop(&mut child).await?;
-                process_group.attach_and_release(child.id().ok_or(SandboxError::Isolation)?)?;
-                resume_child(child.id().ok_or(SandboxError::Isolation)?)?;
-            }
-
-            let stdin = child.stdin.take().ok_or_else(|| {
-                SandboxError::Runtime("Python child stdin was not available".into())
-            })?;
-            let stdout = child.stdout.take().ok_or_else(|| {
-                SandboxError::Runtime("Python child stdout was not available".into())
-            })?;
-            let stderr = child.stderr.take().ok_or_else(|| {
-                SandboxError::Runtime("Python child stderr was not available".into())
-            })?;
-
-            let write_source = async move {
-                let mut stdin = stdin;
-                stdin.write_all(code.as_bytes()).await?;
-                stdin.shutdown().await
-            };
-            let drain_stdout = drain_stream(stdout, stdout_for_run, output_limit);
-            let drain_stderr = drain_stream(stderr, stderr_for_run, output_limit);
-            let wait_child = wait_child_supervised(&mut child, &mut process_group);
-
-            let (write_result, stdout_result, stderr_result, status_result) =
-                tokio::join!(write_source, drain_stdout, drain_stderr, wait_child);
-
-            write_result.map_err(|error| {
-                SandboxError::Runtime(format!("could not send source to Python: {error}"))
-            })?;
-            stdout_result.map_err(|error| {
-                SandboxError::Runtime(format!("could not read Python stdout: {error}"))
-            })?;
-            stderr_result.map_err(|error| {
-                SandboxError::Runtime(format!("could not read Python stderr: {error}"))
-            })?;
-            let status = status_result.map_err(|error| {
-                SandboxError::Runtime(format!("could not wait for Python: {error}"))
-            })?;
-
-            // Collect requested artifacts before the workspace guard drops.
-            // Only a clean exit produces artifacts; anything else (timeout,
-            // crash, spawn failure) leaves the workspace uncollected.
-            let artifacts = if status.code() == Some(0) {
-                collect_artifacts(
-                    &workspace_for_artifacts,
-                    &artifact_requests,
-                    artifact_dir.as_deref(),
-                )
-            } else {
-                Vec::new()
-            };
-
-            Ok::<_, SandboxError>((status.code(), artifacts))
-        };
-
-    let execution_result = tokio::time::timeout(request.limits.timeout(), execution).await;
-    let (exit_code, artifacts, timed_out) = match execution_result {
-        Ok(result) => {
-            let (code, artifacts) = result?;
-            (code, artifacts, false)
-        }
-        Err(_) => (None, Vec::new(), true),
-    };
-
-    let stdout = captured_text(&stdout_capture, output_limit);
-    let stderr = captured_text(&stderr_capture, output_limit);
-    // The supervisor exits 77 only before the runtime starts, and always
-    // reports why on stderr. Treat that as an isolation failure, not as a
-    // user program that happened to exit 77.
-    if supervisor_mode && exit_code == Some(77) && stderr.contains("cortexenv-supervisor:") {
-        return Err(SandboxError::Isolation);
-    }
-
-    Ok(ExecutionResult {
-        id: request.id,
-        exit_code,
-        stdout,
-        stderr,
-        timed_out,
-        duration_ms: started.elapsed().as_millis(),
-        completed_at: chrono::Utc::now(),
-        artifacts,
-    })
-}
-
-/// Collect requested output artifacts from the execution workspace.
-///
-/// Every path is re-validated at collection time and resolved strictly
-/// inside the workspace; missing files, oversized files, and paths that
-/// escape the workspace are skipped (never an error). Collected bytes are
-/// written to `out_dir/<sha256>` when an output directory is given.
-fn collect_artifacts(
-    workspace: &Path,
-    requests: &[ArtifactRequest],
-    out_dir: Option<&Path>,
-) -> Vec<ArtifactManifestEntry> {
-    use sha2::Digest;
-    let Some(out_dir) = out_dir else {
-        return Vec::new();
-    };
-    let mut manifest = Vec::new();
-    for request in requests {
-        if request.validate().is_err() {
-            continue;
-        }
-        let candidate = workspace.join(&request.path);
-        let Ok(canonical) = candidate.canonicalize() else {
-            continue;
-        };
-        let Ok(workspace_canonical) = workspace.canonicalize() else {
-            continue;
-        };
-        if !canonical.starts_with(&workspace_canonical) || !canonical.is_file() {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(&canonical) else {
-            continue;
-        };
-        if bytes.len() as u64 > ArtifactRequest::MAX_ARTIFACT_BYTES {
-            continue;
-        }
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(&bytes);
-        let sha256 = hex::encode(hasher.finalize());
-        if std::fs::create_dir_all(out_dir).is_err() {
-            continue;
-        }
-        if std::fs::write(out_dir.join(&sha256), &bytes).is_err() {
-            continue;
-        }
-        manifest.push(ArtifactManifestEntry {
-            path: request.path.clone(),
-            media_type: request.media_type.clone(),
-            size_bytes: bytes.len() as u64,
-            sha256,
-        });
-    }
-    manifest
+            command
+        },
+    )
+    .await
 }
 
 fn python_executable() -> OsString {
@@ -433,72 +154,6 @@ fn python_executable() -> OsString {
     #[cfg(not(windows))]
     {
         OsString::from("python3")
-    }
-}
-
-fn configured_linux_sandbox() -> Result<bool, SandboxError> {
-    let value = match std::env::var("CORTEXENV_ENABLE_LINUX_SANDBOX") {
-        Ok(value) => Some(value),
-        Err(std::env::VarError::NotPresent) => None,
-        Err(std::env::VarError::NotUnicode(_)) => return Err(SandboxError::Isolation),
-    };
-    parse_linux_sandbox_setting(value.as_deref())
-}
-
-fn parse_linux_sandbox_setting(value: Option<&str>) -> Result<bool, SandboxError> {
-    match value.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        None | Some("") | Some("0") | Some("false") => Ok(false),
-        Some("1") | Some("true") => Ok(true),
-        _ => Err(SandboxError::Isolation),
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-enum ExecutionAdmission {
-    Prepared(PreparedExecution),
-    Workspace(ExecutionWorkspace),
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-impl ExecutionAdmission {
-    fn workspace_path(&self) -> PathBuf {
-        match self {
-            Self::Prepared(prepared) => prepared.workspace().root().to_path_buf(),
-            Self::Workspace(workspace) => workspace.root().to_path_buf(),
-        }
-    }
-
-    fn requires_attach(&self) -> bool {
-        matches!(self, Self::Prepared(_))
-    }
-
-    /// Path of the `cgroup.procs` file the supervisor must attach its
-    /// child to before exec, when this execution was admitted to a cgroup.
-    fn cgroup_procs_path(&self) -> Option<PathBuf> {
-        match self {
-            Self::Prepared(prepared) => {
-                prepared.cgroup_path().map(|path| path.join("cgroup.procs"))
-            }
-            Self::Workspace(_) => None,
-        }
-    }
-}
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-enum ExecutionAdmission {
-    Workspace(ExecutionWorkspace),
-}
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-impl ExecutionAdmission {
-    fn workspace_path(&self) -> PathBuf {
-        match self {
-            Self::Workspace(workspace) => workspace.root().to_path_buf(),
-        }
-    }
-
-    fn requires_attach(&self) -> bool {
-        false
     }
 }
 
@@ -596,207 +251,21 @@ fn resolve_python_for_shell(executable: OsString) -> OsString {
     executable
 }
 
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-struct ProcessGroupGuard {
-    pgid: Pid,
-    armed: bool,
-    admission: Option<ExecutionAdmission>,
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-impl ProcessGroupGuard {
-    fn new(pid: Option<u32>, admission: Option<ExecutionAdmission>) -> Result<Self, SandboxError> {
-        let pid = pid.ok_or(SandboxError::Isolation)?;
-        let pid = i32::try_from(pid).map_err(|_| SandboxError::Isolation)?;
-        Ok(Self {
-            pgid: Pid::from_raw(pid),
-            armed: true,
-            admission,
-        })
-    }
-
-    fn requires_attach(&self) -> bool {
-        self.admission
-            .as_ref()
-            .is_some_and(ExecutionAdmission::requires_attach)
-    }
-
-    fn attach_and_release(&mut self, pid: u32) -> Result<(), SandboxError> {
-        let Some(ExecutionAdmission::Prepared(prepared)) = self.admission.as_mut() else {
-            return Err(SandboxError::Isolation);
-        };
-        prepared.attach_child(pid)?;
-        let _permit = prepared.release_source()?;
-        Ok(())
-    }
-
-    fn terminate(&mut self) -> Result<(), SandboxError> {
-        let result = loop {
-            match killpg(self.pgid, Signal::SIGKILL) {
-                Ok(()) | Err(Errno::ESRCH) => break Ok(()),
-                Err(Errno::EINTR) => continue,
-                Err(_) => break Err(SandboxError::Isolation),
-            }
-        };
-        if let Some(ExecutionAdmission::Prepared(prepared)) = &self.admission {
-            let _ = prepared.kill_children();
-        }
-        if result.is_ok() {
-            self.armed = false;
-        }
-        result
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-async fn wait_for_child_stop(child: &mut tokio::process::Child) -> Result<(), SandboxError> {
-    let pid = child.id().ok_or(SandboxError::Isolation)?;
-    let pid = i32::try_from(pid).map_err(|_| SandboxError::Isolation)?;
-    loop {
-        match nix::sys::wait::waitid(
-            nix::sys::wait::Id::Pid(Pid::from_raw(pid)),
-            nix::sys::wait::WaitPidFlag::WSTOPPED | nix::sys::wait::WaitPidFlag::WNOHANG,
-        ) {
-            Ok(nix::sys::wait::WaitStatus::Stopped(_, Signal::SIGSTOP)) => return Ok(()),
-            Ok(nix::sys::wait::WaitStatus::StillAlive) => {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            Ok(_) => return Err(SandboxError::Isolation),
-            Err(Errno::EINTR) => continue,
-            Err(_) => return Err(SandboxError::Isolation),
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-fn resume_child(pid: u32) -> Result<(), SandboxError> {
-    let pid = i32::try_from(pid).map_err(|_| SandboxError::Isolation)?;
-    kill(Pid::from_raw(pid), Signal::SIGCONT).map_err(|_| SandboxError::Isolation)
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = self.terminate();
-        }
-    }
-}
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-struct ProcessGroupGuard;
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-impl ProcessGroupGuard {
-    fn new(
-        _pid: Option<u32>,
-        _admission: Option<ExecutionAdmission>,
-    ) -> Result<Self, SandboxError> {
-        Ok(Self)
-    }
-}
-
-#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
-async fn wait_child_supervised(
-    child: &mut tokio::process::Child,
-    process_group: &mut ProcessGroupGuard,
-) -> io::Result<ExitStatus> {
-    let pid = child
-        .id()
-        .ok_or_else(|| io::Error::other("Python child PID is unavailable"))?;
-    let pid = i32::try_from(pid).map_err(io::Error::other)?;
-    loop {
-        match nix::sys::wait::waitid(
-            nix::sys::wait::Id::Pid(Pid::from_raw(pid)),
-            nix::sys::wait::WaitPidFlag::WEXITED
-                | nix::sys::wait::WaitPidFlag::WNOWAIT
-                | nix::sys::wait::WaitPidFlag::WNOHANG,
-        ) {
-            Ok(nix::sys::wait::WaitStatus::StillAlive) => {
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-            Ok(_) => break,
-            Err(Errno::EINTR) => continue,
-            Err(_) => return Err(io::Error::other("could not observe Python child exit")),
-        }
-    }
-    process_group
-        .terminate()
-        .map_err(|_| io::Error::other("could not terminate Python process group"))?;
-    child.wait().await
-}
-
-#[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-async fn wait_child_supervised(
-    child: &mut tokio::process::Child,
-    _process_group: &mut ProcessGroupGuard,
-) -> io::Result<ExitStatus> {
-    child.wait().await
-}
-
-/// Bytes one output stream may deliver past the capture limit before
-/// the drain stops reading it (Phase 15 backpressure, TODO 116).
-/// Past this point the child blocks on the OS pipe instead of the API
-/// copying and discarding its output until the deadline; the execution
-/// still ends at its deadline (timeout kill). Finite floods below the
-/// margin complete normally with truncated output (see
-/// `supervised_output_flood_is_truncated`). The capture itself stays
-/// bounded by `output_bytes` throughout, so a flooder can never grow
-/// API memory — only a bounded margin of CPU is spent discarding.
-const OUTPUT_FLOOD_MARGIN_BYTES: usize = 1024 * 1024;
-
-async fn drain_stream<R>(
-    mut stream: R,
-    capture: Arc<Mutex<Vec<u8>>>,
-    limit: usize,
-) -> io::Result<()>
-where
-    R: AsyncRead + Unpin,
-{
-    let mut buffer = [0_u8; 8192];
-    let mut delivered: usize = 0;
-    loop {
-        let count = stream.read(&mut buffer).await?;
-        if count == 0 {
-            return Ok(());
-        }
-        delivered = delivered.saturating_add(count);
-        let mut captured = capture
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let remaining = limit.saturating_sub(captured.len());
-        captured.extend_from_slice(&buffer[..count.min(remaining)]);
-        drop(captured);
-        if delivered > limit.saturating_add(OUTPUT_FLOOD_MARGIN_BYTES) {
-            tracing::warn!(
-                delivered,
-                limit,
-                "output flood: stopping drain, child now throttled by the pipe until its deadline"
-            );
-            return Ok(());
-        }
-    }
-}
-
-fn captured_text(capture: &Mutex<Vec<u8>>, limit: usize) -> String {
-    let bytes = capture
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
-    if text.len() > limit {
-        let mut end = limit;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    text
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::child::{
+        collect_artifacts, drain_stream, wait_child_supervised, ProcessGroupGuard,
+        OUTPUT_FLOOD_MARGIN_BYTES,
+    };
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    use crate::child::{resume_child, wait_for_child_stop};
     use sandbox_common::{Language, NetworkPolicy, ResourceLimits};
+    use std::{
+        io,
+        sync::{Arc, Mutex},
+    };
+    use tokio::io::AsyncRead;
 
     fn request(code: &str) -> ExecutionRequest {
         ExecutionRequest {
@@ -834,12 +303,12 @@ mod tests {
 
     #[test]
     fn linux_sandbox_setting_is_explicit_and_rejects_typos() {
-        assert!(!parse_linux_sandbox_setting(None).unwrap());
-        assert!(!parse_linux_sandbox_setting(Some(" false ")).unwrap());
-        assert!(parse_linux_sandbox_setting(Some("true")).unwrap());
-        assert!(parse_linux_sandbox_setting(Some("1")).unwrap());
+        assert!(!crate::child::parse_linux_sandbox_setting(None).unwrap());
+        assert!(!crate::child::parse_linux_sandbox_setting(Some(" false ")).unwrap());
+        assert!(crate::child::parse_linux_sandbox_setting(Some("true")).unwrap());
+        assert!(crate::child::parse_linux_sandbox_setting(Some("1")).unwrap());
         assert!(matches!(
-            parse_linux_sandbox_setting(Some("tru")),
+            crate::child::parse_linux_sandbox_setting(Some("tru")),
             Err(SandboxError::Isolation)
         ));
     }
@@ -860,7 +329,7 @@ mod tests {
     /// kernel feature is unavailable.
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     async fn supervised(code: &str) -> Option<ExecutionResult> {
-        let Some(supervisor) = resolve_supervisor_binary() else {
+        let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             if require_supervisor() {
                 panic!(
                     "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"
@@ -887,7 +356,7 @@ mod tests {
 
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     async fn supervised_with_limits(code: &str, limits: ResourceLimits) -> Option<ExecutionResult> {
-        let Some(supervisor) = resolve_supervisor_binary() else {
+        let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             if require_supervisor() {
                 panic!(
                     "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"
@@ -918,7 +387,7 @@ mod tests {
     async fn supervisor_mode_uses_rootless_linux_namespaces_when_available() {
         use std::os::unix::fs::MetadataExt;
 
-        let Some(supervisor) = resolve_supervisor_binary() else {
+        let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             eprintln!("skipping supervisor smoke test: cortexenv-supervisor not built");
             return;
         };
@@ -991,7 +460,7 @@ mod tests {
         let mut request = request(&code);
         request.limits.timeout_ms = 10_000;
 
-        let Some(supervisor) = resolve_supervisor_binary() else {
+        let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             eprintln!("skipping supervisor smoke test: cortexenv-supervisor not built");
             return;
         };
@@ -1468,7 +937,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_python_collects_requested_workspace_artifacts() {
-        let Some(supervisor) = resolve_supervisor_binary() else {
+        let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             eprintln!("skipping artifact test: cortexenv-supervisor not built");
             return;
         };

@@ -1,0 +1,17 @@
+# With one replica, a voluntary eviction (node drain, upgrade) would
+# otherwise take the only pod down. minAvailable: 1 blocks that — the
+# operator drains the node only after deleting the PDB or accepting
+# the downtime. Delete this object if planned downtime is acceptable.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: cortexenv
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortexenv

@@ -12,6 +12,10 @@
 
 use sandbox_common::{ExecutionRequest, ExecutionResult, SandboxError};
 use serde::{Deserialize, Serialize};
+/// `Path`/`PathBuf` are only used by the Linux-gated supervised path
+/// (helper resolution); gating the import keeps the Windows build
+/// warning-free (Phase 20, CI run 48542147341).
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 use std::path::{Path, PathBuf};
 use wasmtime::{Engine, Instance, Module, Store, StoreLimitsBuilder};
 
@@ -46,10 +50,10 @@ const HELPER_STDOUT_CAP_BYTES: usize = 64 * 1024;
 /// (trusted mode only).
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 pub(crate) fn supervised_paths() -> Option<(PathBuf, PathBuf)> {
-    if !crate::python::linux_supervisor_enabled() {
+    if !crate::child::linux_supervisor_enabled() {
         return None;
     }
-    let supervisor = crate::python::supervisor_binary()?;
+    let supervisor = crate::child::supervisor_binary()?;
     let helper = resolve_wasm_helper_binary(&supervisor)?;
     Some((supervisor, helper))
 }
@@ -324,7 +328,7 @@ mod tests {
     /// Returns `None` when either binary cannot be located.
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     fn test_supervised_paths() -> Option<(PathBuf, PathBuf)> {
-        let supervisor = crate::python::supervisor_binary()?;
+        let supervisor = crate::child::supervisor_binary()?;
         let helper = resolve_wasm_helper_binary(&supervisor)?;
         Some((supervisor, helper))
     }

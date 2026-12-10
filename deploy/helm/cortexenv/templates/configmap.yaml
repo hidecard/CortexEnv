@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "cortexenv.name" . }}-config
+  namespace: {{ include "cortexenv.namespace" . }}
+  labels:
+    {{- include "cortexenv.labels" . | nindent 4 }}
+data:
+  CORTEXENV_BIND: "0.0.0.0:8080"
+  CORTEXENV_SECURITY_MODE: {{ .Values.securityMode | quote }}
+  CORTEXENV_ENABLE_LINUX_SANDBOX: {{ .Values.enableLinuxSandbox | quote }}
+  CORTEXENV_DATA_DIR: {{ .Values.dataDir | quote }}
+  CORTEXENV_PRINCIPALS_FILE: "/config/principals.json"
+  CORTEXENV_LOG: {{ .Values.logLevel | quote }}
+  CORTEXENV_MAX_CONCURRENT_EXECUTIONS: {{ .Values.config.maxConcurrentExecutions | quote }}
+  CORTEXENV_JOB_QUEUE_CAPACITY: {{ .Values.config.jobQueueCapacity | quote }}
+  CORTEXENV_MAX_EXECUTIONS_PER_KEY: {{ .Values.config.maxExecutionsPerKey | quote }}
+  CORTEXENV_PER_KEY_REQUESTS_PER_SECOND: {{ .Values.config.perKeyRequestsPerSecond | quote }}
+  CORTEXENV_PER_KEY_REQUEST_BURST: {{ .Values.config.perKeyRequestBurst | quote }}
+  CORTEXENV_JOB_RETENTION_DAYS: {{ .Values.config.jobRetentionDays | quote }}
+  CORTEXENV_ARTIFACT_TTL_DAYS: {{ .Values.config.artifactTtlDays | quote }}
+  CORTEXENV_REQUIRE_DELETE_APPROVAL: {{ .Values.config.requireDeleteApproval | quote }}

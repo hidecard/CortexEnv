@@ -576,7 +576,7 @@ components:
       properties:
         schema_version: { type: string, const: v1 }
         id: { type: string, format: uuid }
-        runtime: { type: string, enum: [wasm, javascript, python] }
+        runtime: { type: string, enum: [wasm, javascript, python, shell] }
         runtime_version:
           type: [string, 'null']
           description: Runtime pinning is reserved; non-null values are rejected by the current local executor.

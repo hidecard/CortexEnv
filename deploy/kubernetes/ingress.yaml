@@ -1,0 +1,33 @@
+# Public entry point. Replace `cortexenv.example.com` with the real
+# host and point `tls.secretName` at a certificate issued for it
+# (cert-manager or manual). The annotations below are for
+# ingress-nginx; other controllers need their own annotations.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: cortexenv
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+  annotations:
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "12m"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - cortexenv.example.com
+      secretName: cortexenv-tls
+  rules:
+    - host: cortexenv.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: cortexenv
+                port:
+                  number: 8080

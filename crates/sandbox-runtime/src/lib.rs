@@ -1,4 +1,4 @@
-//! Language runtime adapters for WebAssembly, JavaScript, and Python.
+//! Language runtime adapters for WebAssembly, JavaScript, Python, and Shell.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -13,9 +13,11 @@ use std::{
 };
 use tokio::time::sleep;
 
+mod child;
 mod javascript;
 mod python;
 mod python_env;
+mod shell;
 mod supervised;
 mod wasm;
 
@@ -96,7 +98,7 @@ const fn single_process_limits() -> ResourceLimits {
     }
 }
 
-const RUNTIME_PROFILES: [RuntimeProfile; 3] = [
+const RUNTIME_PROFILES: [RuntimeProfile; 4] = [
     RuntimeProfile {
         language: Language::Wasm,
         runtime: "wasmtime",
@@ -136,6 +138,24 @@ const RUNTIME_PROFILES: [RuntimeProfile; 3] = [
         runtime: "python3",
         pinned_version: "python3 (system interpreter)",
         input: RuntimeInput::SourceText,
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: default_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
+    RuntimeProfile {
+        language: Language::Shell,
+        runtime: "bash",
+        pinned_version: "bash (system shell)",
+        input: RuntimeInput::SourceText,
+        // Like Python: a child `bash --noprofile --norc -s` behind the
+        // supervisor in restricted mode (Shell seccomp allowlist), run
+        // directly in trusted mode. Network is deny; the profile
+        // denies socket syscalls, so `curl`/`nc` fail inside the guest
+        // even though bash can fork + exec.
         child_process: true,
         timeout: true,
         memory_limit: true,
@@ -190,7 +210,7 @@ impl Runtime {
         runtime_profile(language).map(|profile| profile.default_limits.clone())
     }
 
-    /// Execute a request. WASM `code` is a hex-encoded module; JavaScript and Python `code` is source text.
+    /// Execute a request. WASM `code` is a hex-encoded module; JavaScript, Python, and Shell `code` is source text.
     pub async fn execute(
         &self,
         request: ExecutionRequest,
@@ -207,15 +227,16 @@ impl Runtime {
         artifact_dir: Option<&std::path::Path>,
     ) -> Result<ExecutionResult, SandboxError> {
         self.engine.validate(&request)?;
-        // In `restricted` mode only supervised runtimes may run: Python,
-        // WASM, and JavaScript behind the native child supervisor (WASM
-        // via the `cortexenv-wasm-helper` binary, JavaScript via the
-        // `cortexenv-js-helper` binary). `hostile-code` rejects
+        // In `restricted` mode only supervised runtimes may run: Python
+        // and Shell behind the native child supervisor, WASM via the
+        // `cortexenv-wasm-helper` binary, JavaScript via the
+        // `cortexenv-js-helper` binary. `hostile-code` rejects
         // everything. The gate is per request so a deployment can serve
         // health/metrics in `restricted` mode while execution stays
         // fail-closed until the supervisor is available.
         let supervisor_available = match request.language {
-            Language::Python => python::linux_supervisor_enabled(),
+            Language::Python => child::linux_supervisor_enabled(),
+            Language::Shell => child::linux_supervisor_enabled(),
             Language::Wasm => wasm::supervised_available(),
             Language::JavaScript => javascript::supervised_available(),
         };
@@ -226,6 +247,7 @@ impl Runtime {
             Language::Wasm => self.execute_wasm(request).await,
             Language::JavaScript => self.execute_javascript(request).await,
             Language::Python => python::execute_with_artifact_dir(&request, artifact_dir).await,
+            Language::Shell => shell::execute_with_artifact_dir(&request, artifact_dir).await,
         }
     }
 
@@ -298,7 +320,7 @@ mod tests {
 
     #[test]
     fn discovers_all_registered_runtime_profiles() {
-        assert_eq!(runtime_profiles().len(), 3);
+        assert_eq!(runtime_profiles().len(), 4);
         assert_eq!(
             Runtime::profile(Language::Wasm).unwrap().runtime,
             "wasmtime"
@@ -311,6 +333,11 @@ mod tests {
         assert!(python.child_process);
         assert!(python.memory_limit);
         assert!(!python.hostile_code_boundary);
+        let shell = Runtime::profile(Language::Shell).unwrap();
+        assert_eq!(shell.runtime, "bash");
+        assert!(shell.child_process);
+        assert!(shell.memory_limit);
+        assert!(!shell.hostile_code_boundary);
     }
 
     #[test]
@@ -400,6 +427,13 @@ mod tests {
                 .pinned_version
                 .starts_with("python3"),
             "Python pins the interpreter selector, not a crate version"
+        );
+        assert!(
+            Runtime::profile(Language::Shell)
+                .unwrap()
+                .pinned_version
+                .starts_with("bash"),
+            "Shell pins the interpreter selector, not a crate version"
         );
     }
 
@@ -574,7 +608,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn wasm_dispatch_uses_the_supervisor_when_enabled() {
-        let Some(supervisor) = python::supervisor_binary() else {
+        let Some(supervisor) = child::supervisor_binary() else {
             if require_supervisor() {
                 panic!(
                     "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"
@@ -629,7 +663,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn javascript_dispatch_uses_the_supervisor_when_enabled() {
-        let Some(supervisor) = python::supervisor_binary() else {
+        let Some(supervisor) = child::supervisor_binary() else {
             if require_supervisor() {
                 panic!(
                     "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"
@@ -676,7 +710,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn javascript_executes_in_restricted_mode_behind_supervisor() {
-        let Some(supervisor) = python::supervisor_binary() else {
+        let Some(supervisor) = child::supervisor_binary() else {
             if require_supervisor() {
                 panic!(
                     "CORTEXENV_REQUIRE_SUPERVISOR is set but the supervisor binary could not be resolved"

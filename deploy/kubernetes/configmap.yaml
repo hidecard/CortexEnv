@@ -1,0 +1,28 @@
+# Non-secret configuration for the CortexEnv API server. Mirrors
+# docker-compose.pilot.yml. Secrets (API key, JWT secret, principals
+# file) live in secret.yaml / the principals Secret, never here.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: cortexenv-config
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+data:
+  CORTEXENV_BIND: "0.0.0.0:8080"
+  # Production-oriented mode: only Python/WASM/JavaScript behind the
+  # native child supervisor may run; hostile-code refuses to start.
+  CORTEXENV_SECURITY_MODE: "restricted"
+  CORTEXENV_ENABLE_LINUX_SANDBOX: "true"
+  CORTEXENV_DATA_DIR: "/data"
+  CORTEXENV_PRINCIPALS_FILE: "/config/principals.json"
+  CORTEXENV_LOG: "info"
+  CORTEXENV_MAX_CONCURRENT_EXECUTIONS: "4"
+  CORTEXENV_JOB_QUEUE_CAPACITY: "128"
+  CORTEXENV_MAX_EXECUTIONS_PER_KEY: "2"
+  CORTEXENV_PER_KEY_REQUESTS_PER_SECOND: "5"
+  CORTEXENV_PER_KEY_REQUEST_BURST: "10"
+  CORTEXENV_JOB_RETENTION_DAYS: "30"
+  CORTEXENV_ARTIFACT_TTL_DAYS: "30"
+  CORTEXENV_REQUIRE_DELETE_APPROVAL: "true"

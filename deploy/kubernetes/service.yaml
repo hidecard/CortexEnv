@@ -1,0 +1,19 @@
+# Cluster-internal access only. TLS terminates at the Ingress; the
+# Service is never exposed with a LoadBalancer/NodePort.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cortexenv
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: cortexenv
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+      protocol: TCP

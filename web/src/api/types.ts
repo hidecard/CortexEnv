@@ -3,7 +3,7 @@
 // crates/sandbox-common/src/contract/mod.rs + crates/sandbox-api/src/lib.rs
 // (JobStatus) + crates/sandbox-api/src/durable.rs (JobRecord).
 
-export type Runtime = "wasm" | "javascript" | "python";
+export type Runtime = "wasm" | "javascript" | "python" | "shell";
 export type NetworkPolicy = "deny" | "loopback";
 export type JobState =
   | "queued"

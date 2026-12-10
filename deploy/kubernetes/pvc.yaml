@@ -1,0 +1,19 @@
+# Durable state: jobs, artifacts, audit log, quota, projects, sessions.
+# Single-node only — ReadWriteOnce, one replica. Back it up with
+# `cortexenv backup` (see docs/operations.md); the PVC is the only
+# stateful piece of the deployment.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cortexenv-data
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 10Gi

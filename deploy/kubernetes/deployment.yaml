@@ -1,0 +1,107 @@
+# CortexEnv API server.
+#
+# Security posture (mirrors docker-compose.pilot.yml):
+# - Runs as uid 10001, non-root, read-only root filesystem, no
+#   privilege escalation, ALL capabilities dropped. The pod is NOT
+#   privileged: the supervisor creates user/mount/PID/network
+#   namespaces as an unprivileged user, which is exactly why nodes
+#   must allow unprivileged user namespaces (see docs/kubernetes.md).
+# - `strategy: Recreate`: one replica + a ReadWriteOnce PVC cannot
+#   roll; a new pod replaces the old one.
+# - Replicas are fixed at 1: the durable store is local disk. Scaling
+#   out needs the multi-node item (deferred); do not raise this
+#   without shared storage + distributed quota.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cortexenv
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortexenv
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cortexenv
+        app.kubernetes.io/part-of: cortexenv
+    spec:
+      serviceAccountName: cortexenv
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cortexenv
+          image: cortexenv:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: cortexenv-config
+            - secretRef:
+                name: cortexenv-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: principals
+              mountPath: /config/principals.json
+              subPath: principals.json
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 3
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: cortexenv-data
+        - name: principals
+          secret:
+            secretName: cortexenv-principals
+            defaultMode: 0o400
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi

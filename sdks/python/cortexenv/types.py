@@ -68,7 +68,7 @@ DEFAULT_OUTPUT_BYTES = 1024 * 1024
 MAX_CODE_BYTES = 16 * 1024 * 1024
 MAX_ARTIFACTS = 16  # ArtifactRequest::MAX_ARTIFACTS
 
-RUNTIMES = frozenset({"wasm", "javascript", "python"})
+RUNTIMES = frozenset({"wasm", "javascript", "python", "shell"})
 # Wire form: "deny" | "loopback" are unit variants. "allowlist" is NOT a
 # plain string on the wire — it serializes as {"allowlist": [...]} — so
 # this SDK only accepts the two string forms (see README).
