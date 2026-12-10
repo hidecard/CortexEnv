@@ -55,6 +55,10 @@ pub mod kinds {
     pub const PROJECT_MEMBER_ADDED: &str = "project.member_added";
     /// A project member was removed (Phase 16).
     pub const PROJECT_MEMBER_REMOVED: &str = "project.member_removed";
+    /// A project's policy was changed through the policy endpoint
+    /// (Phase 19): name or quota limits, with before/after values
+    /// in the event details.
+    pub const PROJECT_POLICY_CHANGED: &str = "project.policy_changed";
 }
 
 /// One audit event.

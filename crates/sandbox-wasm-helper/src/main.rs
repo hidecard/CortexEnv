@@ -217,6 +217,10 @@ fn main() {
     // 77). Installing here — right after exec, before any guest code
     // runs — is the same filter the supervisor would have installed.
     // A failure fails closed: never run a guest module unfiltered.
+    // Seccomp is Linux-only: on other targets this helper refuses to
+    // run at all rather than executing a guest module unfiltered (the
+    // runtime never invokes the helper off Linux).
+    #[cfg(target_os = "linux")]
     if let Err(error) =
         sandbox_core::linux::apply_seccomp_profile(sandbox_core::linux::SeccompProfile::Wasm)
     {
@@ -224,6 +228,8 @@ fn main() {
             "could not install WASM seccomp profile: {error:?}"
         ));
     }
+    #[cfg(not(target_os = "linux"))]
+    fail("cortexenv-wasm-helper: linux only — seccomp is unavailable here");
     let mut input = Vec::new();
     let mut stdin = std::io::stdin().lock();
     // Read stdin fully but bounded: a request larger than the cap is a

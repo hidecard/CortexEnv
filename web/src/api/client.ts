@@ -11,6 +11,7 @@ import type {
   ApprovalListResponse,
   ApprovalRecord,
   AuditListResponse,
+  DatasetAnalysis,
   DestructiveAction,
   ExecutionRequestV1,
   ExecutionResultV1,
@@ -240,6 +241,21 @@ export class CortexEnvClient {
     return this.request(`/v1/executions/${encodeURIComponent(jobId)}/artifacts`, {
       method: "POST",
       headers: { "X-Artifact-Name": name, "Content-Type": mediaType },
+      body: bytes as BodyInit,
+    }, (res) => res.json());
+  }
+
+  /**
+   * POST /v1/datasets/analyze — analyse an uploaded Parquet file
+   * (Phase 19, TODO 370). Raw bytes in the body, `X-Dataset-Name`
+   * echoes the file name. Returns schema, row counts and sample
+   * rows; nothing is persisted. 400 for non-Parquet/corrupt files,
+   * 413 past the 10 MB cap.
+   */
+  async analyzeDataset(name: string, bytes: Uint8Array): Promise<DatasetAnalysis> {
+    return this.request("/v1/datasets/analyze", {
+      method: "POST",
+      headers: { "X-Dataset-Name": name, "Content-Type": "application/vnd.apache.parquet" },
       body: bytes as BodyInit,
     }, (res) => res.json());
   }

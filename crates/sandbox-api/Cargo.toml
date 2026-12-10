@@ -42,6 +42,11 @@ tower_governor = "0.4"
 jsonwebtoken = "9"
 sha2 = "0.10"
 hex = "0.4"
+# Phase 19 (TODO 370): Parquet analysis for dataset uploads. No
+# arrow (heavy); the Row API plus the common codecs is enough to
+# report schema, row counts and sample rows. Unsupported codecs
+# (e.g. Brotli) fail with a named error instead of a silent skip.
+parquet = { version = "60", default-features = false, features = ["snap", "zstd", "lz4", "flate2-zlib-rs"] }
 
 [dev-dependencies]
 async-trait = "0.1"

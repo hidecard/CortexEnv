@@ -8,6 +8,8 @@ pub mod approvals;
 pub mod audit;
 /// Principal model, roles, and credential sources (Phase 6).
 pub mod auth;
+/// Dataset analysis: Parquet schema, row counts, sample rows (Phase 19).
+pub mod datasets;
 /// Durable job records, artifacts, and data-directory lifecycle (Phase 5).
 pub mod durable;
 /// Observability: structured JSON logs and request correlation (Phase 7).
@@ -29,7 +31,7 @@ use axum::{
     http::{header::HeaderName, Request, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use dashmap::{mapref::entry::Entry, DashMap};
@@ -1153,6 +1155,8 @@ fn router_from_state(state: Arc<AppState>) -> (Router, Arc<AppState>) {
             delete(remove_project_member),
         )
         .route("/v1/projects/:id/quota", get(get_project_quota))
+        .route("/v1/projects/:id/policy", patch(update_project_policy))
+        .route("/v1/datasets/analyze", post(analyze_dataset))
         .route("/v1/execute", post(execute))
         .route("/v1/execute/async", post(execute_async))
         .route("/v1/executions", get(list_executions))
@@ -2081,6 +2085,90 @@ async fn remove_project_member(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Change a project's policy (Phase 19): its display name and its
+/// quota limits. This is the general policy-change endpoint TODO 236
+/// was waiting for — every authorization-policy mutation (membership
+/// changes since Phase 16, policy changes here) is recorded as an
+/// audit event with the acting principal and the before/after values.
+/// Only the project owner or an Operator+ principal may change
+/// policy; anyone else gets 404, so existence does not leak across
+/// tenants. At least one field must be present, otherwise 400.
+async fn update_project_policy(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(payload): Json<Value>,
+) -> Result<Json<Project>, (StatusCode, String)> {
+    let mut project = project_visible_to(&state, &id, principal.as_ref())
+        .ok_or((StatusCode::NOT_FOUND, "project not found".to_string()))?;
+    let allowed = match principal.as_ref() {
+        None => true,
+        Some(p) => p.has_role(Role::Operator) || project.owner == p.id,
+    };
+    if !allowed {
+        return Err((StatusCode::NOT_FOUND, "project not found".to_string()));
+    }
+    let mut changes: Vec<String> = Vec::new();
+    if let Some(name) = payload.get("name") {
+        let name = name
+            .as_str()
+            .ok_or((StatusCode::BAD_REQUEST, "name must be a string".to_string()))?;
+        let name = name.trim();
+        if name.is_empty() || name.len() > MAX_PROJECT_NAME_LEN {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("name must be 1..={MAX_PROJECT_NAME_LEN} characters"),
+            ));
+        }
+        if name != project.name {
+            changes.push(format!("name: {} -> {name}", project.name));
+            project.name = name.to_string();
+        }
+    }
+    if let Some(limit) = payload.get("daily_execution_limit") {
+        let limit = limit.as_u64().ok_or((
+            StatusCode::BAD_REQUEST,
+            "daily_execution_limit must be a non-negative integer".to_string(),
+        ))?;
+        if limit != project.daily_execution_limit {
+            changes.push(format!(
+                "daily_execution_limit: {} -> {limit}",
+                project.daily_execution_limit
+            ));
+            project.daily_execution_limit = limit;
+        }
+    }
+    if let Some(limit) = payload.get("storage_limit_bytes") {
+        let limit = limit.as_u64().ok_or((
+            StatusCode::BAD_REQUEST,
+            "storage_limit_bytes must be a non-negative integer".to_string(),
+        ))?;
+        if limit != project.storage_limit_bytes {
+            changes.push(format!(
+                "storage_limit_bytes: {} -> {limit}",
+                project.storage_limit_bytes
+            ));
+            project.storage_limit_bytes = limit;
+        }
+    }
+    if changes.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "at least one policy field (name, daily_execution_limit, storage_limit_bytes) must change".to_string(),
+        ));
+    }
+    state.projects.update(&project).map_err(store_error)?;
+    state.record_audit(
+        &audit_actor(principal.as_ref()),
+        principal.as_ref().and_then(|p| p.org.as_deref()),
+        audit_kinds::PROJECT_POLICY_CHANGED,
+        None,
+        None,
+        Some(format!("project={id} {}", changes.join("; "))),
+    );
+    Ok(Json(project))
+}
+
 /// Today's usage vs limits for one project (Phase 16). Same
 /// visibility as get: a principal that may not see the project gets
 /// 404. Limits are `0` when unlimited.
@@ -2103,6 +2191,36 @@ async fn get_project_quota(
         "storage_bytes_used": storage_bytes_used,
         "storage_limit_bytes": project.storage_limit_bytes,
     })))
+}
+
+/// Analyse an uploaded Parquet file (Phase 19, TODO 370): schema,
+/// row counts and sample rows, without persisting anything. The body
+/// is the raw file bytes (10 MB cap, matching the web UI); the
+/// optional `X-Dataset-Name` header is echoed in the response. Not a
+/// Parquet file (or a truncated/corrupt one) is 400; oversize is 413.
+/// Analysis is read-only, so no role gate beyond authentication —
+/// unlike artifact uploads, nothing is stored.
+async fn analyze_dataset(
+    State(_state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Json<crate::datasets::DatasetAnalysis>, (StatusCode, String)> {
+    if body.len() > crate::datasets::MAX_DATASET_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!(
+                "dataset exceeds the {} byte analysis cap",
+                crate::datasets::MAX_DATASET_BYTES
+            ),
+        ));
+    }
+    let name = headers
+        .get("X-Dataset-Name")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    crate::datasets::analyze_parquet(&body, name)
+        .map(Json)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))
 }
 
 /// Create an agent session (Phase 14). The session starts empty; runs
@@ -6484,6 +6602,100 @@ mod tests {
                 .contains("jwt:alice"),
             "member-removed detail must name the member: {:?}",
             removed.detail
+        );
+    }
+
+    #[tokio::test]
+    async fn project_policy_changes_are_audited() {
+        // Phase 19 (TODO 236): the general policy-change endpoint
+        // `PATCH /v1/projects/:id/policy` closes the last gap in the
+        // audit item — every authorization-policy mutation (membership
+        // since Phase 16, policy here) lands in the hash-chained log
+        // with the acting principal and before/after values.
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let operator = mint_jwt("op", &["operator"], secret);
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let (app, state) = router_with_auth_config_and_state(
+            Arc::new(Runtime::default()),
+            None,
+            Some(secret.into()),
+            4,
+        );
+        let (status, created) = authed_request(
+            app.clone(),
+            "POST",
+            "/v1/projects",
+            Some(&operator),
+            Some(serde_json::json!({"name": "policy-test"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        let id = created["id"].as_str().unwrap().to_string();
+        // A member who is not the owner cannot change policy: 404,
+        // and no audit event is recorded for the denied attempt.
+        let (status, _) = authed_request(
+            app.clone(),
+            "PATCH",
+            &format!("/v1/projects/{id}/policy"),
+            Some(&alice),
+            Some(serde_json::json!({"daily_execution_limit": 5})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        // An empty change is 400.
+        let (status, _) = authed_request(
+            app.clone(),
+            "PATCH",
+            &format!("/v1/projects/{id}/policy"),
+            Some(&operator),
+            Some(serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // A no-op value (same limit) is 400 too — nothing changed.
+        let (status, _) = authed_request(
+            app.clone(),
+            "PATCH",
+            &format!("/v1/projects/{id}/policy"),
+            Some(&operator),
+            Some(serde_json::json!({"daily_execution_limit": 100})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        // The owner/operator change lands: name + both limits.
+        let (status, updated) = authed_request(
+            app.clone(),
+            "PATCH",
+            &format!("/v1/projects/{id}/policy"),
+            Some(&operator),
+            Some(serde_json::json!({
+                "name": "renamed",
+                "daily_execution_limit": 5,
+                "storage_limit_bytes": 1024,
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{updated}");
+        assert_eq!(updated["name"], "renamed");
+        assert_eq!(updated["daily_execution_limit"], 5);
+        assert_eq!(updated["storage_limit_bytes"], 1024);
+
+        let (events, _) = state.audit.read(100, None);
+        assert!(state.audit.verify(), "audit hash chain must verify");
+        let changed = events
+            .iter()
+            .find(|event| event.event == crate::audit::kinds::PROJECT_POLICY_CHANGED)
+            .expect("missing project.policy_changed audit event");
+        assert_eq!(changed.actor, "jwt:op");
+        let detail = changed.detail.as_deref().unwrap_or("");
+        assert!(detail.contains(&id), "detail must name the project");
+        assert!(
+            detail.contains("daily_execution_limit: 100 -> 5"),
+            "detail must show the before/after limit: {detail}"
+        );
+        assert!(
+            detail.contains("name: policy-test -> renamed"),
+            "detail must show the before/after name: {detail}"
         );
     }
 

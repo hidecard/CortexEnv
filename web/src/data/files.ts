@@ -1,8 +1,10 @@
 // Client-side dataset handling: type/size validation, CSV + JSON parsing
 // for preview and column detection, and Parquet magic-byte validation.
-// No file bytes leave the browser except as part of a generated analysis
-// run (small CSV/JSON embedded inline — see analysis/templates.ts) or as
-// an explicit artifact upload to a job.
+// File bytes leave the browser in two cases: as part of a generated
+// analysis run (small CSV/JSON embedded inline — see
+// analysis/templates.ts), as an explicit artifact upload to a job, or
+// to the server's Parquet analysis endpoint (`POST /v1/datasets/analyze`,
+// Phase 19 — the bytes are analysed in memory and never persisted).
 //
 // Limits:
 // - MAX_UPLOAD_BYTES 10 MiB: matches the server artifact cap

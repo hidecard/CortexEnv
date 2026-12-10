@@ -64,6 +64,11 @@ removing a non-member is 404.
 - `GET /v1/projects/:id/quota` — usage vs limits:
   `{project_id, project, executions_today, daily_execution_limit,
   storage_bytes_used, storage_limit_bytes}`.
+- `PATCH /v1/projects/:id/policy` — change policy (Phase 19, TODO
+  236): `{name?, daily_execution_limit?, storage_limit_bytes?}`.
+  Owner or Operator+ only (others get 404); at least one field must
+  actually change (else 400). Returns the updated project and records
+  a `project.policy_changed` audit event with before/after values.
 
 Executions run under a project by adding `project_id` to the
 execution request body (sync `POST /v1/execute` and async
@@ -111,7 +116,9 @@ environment:
 
 Project create/delete/member add/member remove are audit-logged
 (`project.created`, `project.deleted`, `project.member_added`,
-`project.member_removed`). Async submissions under a project include
+`project.member_removed`), and so is every policy change through
+`PATCH /v1/projects/:id/policy` (`project.policy_changed`, with
+before/after values — Phase 19, TODO 236). Async submissions under a project include
 `project=<id>` in the `execution.submitted` audit detail.
 
 ## Single-node limits

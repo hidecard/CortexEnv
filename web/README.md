@@ -53,7 +53,9 @@ cannot call it. Two supported shapes:
   local labels until it is wired up.
 - **Workspace + upload** — CSV/JSON/Parquet, max 10 MB each (the server
   artifact cap), validated client-side (CSV/JSON parse, Parquet `PAR1`
-  magic bytes). Files stay in memory in this tab.
+  magic bytes). Files stay in memory in this tab. Parquet files are
+  analysed by the server (`POST /v1/datasets/analyze`, Phase 19) for
+  columns, row count and preview rows right after upload.
 - **Ask about your data** — the chat composes editable Python from your
   question using the dataset's real columns. This is **template-based**:
   the server does have a live agent endpoint now (`POST
@@ -69,8 +71,10 @@ cannot call it. Two supported shapes:
   upload/mount endpoint, so small CSV/JSON files (≤ 256 KiB) are
   embedded base64 in the generated code, which writes the file into the
   execution workspace before analysing it. Larger files stay
-  workspace-local; Parquet is validated and stored but cannot be
-  analysed yet (no mount endpoint, no guaranteed Parquet reader).
+  workspace-local; Parquet can be previewed here (server analysis,
+  Phase 19) but cannot be embedded into generated code — the Python
+  runtime has no Parquet reader, so code generation still needs CSV
+  or JSON.
 - **Run / stop / retry / rerun** — async jobs (`POST
   /v1/execute/async`), cancel (`POST /v1/executions/:id/cancel`), retry
   and rerun resubmit the same code as a new job.
@@ -116,10 +120,10 @@ cannot call it. Two supported shapes:
 - Visual/accessibility review in a real browser is still open (the
   static pass + in-browser checks in `tests/e2e/a11y.spec.ts` cover
   metadata, labels, `lang` switching and 390 px overflow only).
-- Parquet analysis and live incremental stdout streaming still need
-  backend work; WS auth and the org/project endpoints are done
-  (Phase 18 / Phase 16) — the web UI just does not call the project
-  endpoints yet.
+- Live incremental stdout streaming still needs backend work; WS auth
+  and the org/project endpoints are done (Phase 18 / Phase 16) — the
+  web UI just does not call the project endpoints yet. Parquet analysis
+  landed in Phase 19 (server endpoint + web UI preview).
 - The E2E suite runs against the debug API binary built from the
   current working tree (`../target/debug/cortexenv-server`, started
   by Playwright per invocation). The suite used to expose a server

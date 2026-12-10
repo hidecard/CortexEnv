@@ -164,6 +164,40 @@ export function renderAnalysis(ctx: AppContext, container: HTMLElement): void {
       ctx.setWorkspace(addFile(ctx.workspace, result.dataset));
       ctx.logActivity("upload", `${result.dataset.name} (${formatBytes(result.dataset.size)})`);
       refreshFiles();
+      // Parquet files get their columns/rows/preview from the server
+      // analysis endpoint (Phase 19, TODO 370) instead of the old
+      // "cannot be analysed yet" note. On failure (server unreachable
+      // or an unreadable file) the note stays and the file remains
+      // listed without a preview — analysis is best-effort here.
+      if (result.dataset.kind === "parquet") {
+        try {
+          const analysis = await ctx.client.analyzeDataset(
+            result.dataset.name,
+            result.dataset.bytes,
+          );
+          const previewRows = analysis.sample_rows.map((row) => {
+            const rec: Record<string, string> = {};
+            for (const col of analysis.columns) {
+              const value = row[col.name];
+              rec[col.name] = value === null || value === undefined ? "" : String(value);
+            }
+            return rec;
+          });
+          ctx.setWorkspace(
+            addFile(ctx.workspace, {
+              ...result.dataset,
+              columns: analysis.columns.map((col) => col.name),
+              rowCount: analysis.num_rows,
+              previewRows,
+              note: null,
+            }),
+          );
+          refreshFiles();
+        } catch {
+          // Keep the parquet note; the file stays usable as a stored
+          // upload, just without columns/preview.
+        }
+      }
     }
   }
 
@@ -211,7 +245,7 @@ export function renderAnalysis(ctx: AppContext, container: HTMLElement): void {
       ctx.logActivity("compose", prompt);
     } else {
       const reason = composed.warnings.includes("parquet_unavailable")
-        ? t("upload.parquetNote")
+        ? t("chat.parquetNoCodegen")
         : t("upload.embedTooBig");
       state.messages.push({ role: "assistant", text: reason });
     }

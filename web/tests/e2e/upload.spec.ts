@@ -1,10 +1,18 @@
 // Browser upload flow: file input → client-side parse → workspace
-// list + preview table (TODO 370). Upload itself needs no server
+// list + preview table (TODO 370). CSV/JSON upload needs no server
 // round-trip — the dataset is parsed locally (see
-// web/src/data/files.ts) and embedded into generated code at run time;
-// login is still required to reach the analysis view.
+// web/src/data/files.ts) and embedded into generated code at run time.
+// Parquet is the exception: it is validated locally, then analysed by
+// the server (POST /v1/datasets/analyze, Phase 19) for its columns,
+// row count and preview rows. Login is still required to reach the
+// analysis view.
 import { expect, test } from "@playwright/test";
+import { fileURLToPath } from "node:url";
 import { loginWithRetry, marker } from "./helpers";
+
+const sampleParquet = fileURLToPath(
+  new URL("./fixtures/sample.parquet", import.meta.url),
+);
 
 const csv = (m: string) => `name,score\nada,91\nbob,84\n${m},77\n`;
 
@@ -39,6 +47,29 @@ test("csv upload appears in the workspace with counts and a preview table", asyn
   await expect(preview).toContainText("score");
   await expect(preview).toContainText("ada");
   await expect(preview).toContainText(m);
+});
+
+test("parquet upload is analysed by the server and shows columns and a preview", async ({
+  page,
+}) => {
+  await loginWithRetry(page);
+  await page
+    .locator('input[type="file"]')
+    .setInputFiles(sampleParquet);
+  const item = page.locator(".file-list .file-item", {
+    hasText: "sample.parquet",
+  });
+  // Server analysis fills in the row count (3) and column count (4)
+  // that the local Parquet validator cannot provide.
+  await expect(item).toContainText("parquet");
+  await expect(item).toContainText("3");
+  await expect(item).toContainText("4");
+  const preview = page.locator(".file-list .preview");
+  await expect(preview).toContainText("id");
+  await expect(preview).toContainText("name");
+  await expect(preview).toContainText("score");
+  await expect(preview).toContainText("amy");
+  await expect(preview).toContainText("9.5");
 });
 
 test("json upload appears in the workspace with a preview", async ({ page }) => {

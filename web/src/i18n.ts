@@ -77,6 +77,7 @@ export type MessageId =
   | "chat.send"
   | "chat.attachHint"
   | "chat.composerNote"
+  | "chat.parquetNoCodegen"
   | "chat.activity"
   | "chat.noDataset"
   | "run.run"
@@ -205,7 +206,9 @@ export const MESSAGES: Record<Locale, Record<MessageId, string>> = {
     "upload.badJson": "is not valid JSON.",
     "upload.embedTooBig": "is too large to send inside an analysis run (max 256 KB). It is kept in the workspace; use a smaller extract for now.",
     "upload.parquetNote":
-      "Parquet files are validated and stored in this workspace, but they cannot be analysed yet: the server has no dataset-upload endpoint and no Parquet reader is guaranteed in the Python runtime. CSV and JSON work end to end.",
+      "Parquet file stored, but the server could not analyse it (unreachable, or an unreadable file). Columns and preview need a running server with the dataset endpoint; CSV and JSON are analysed in the browser.",
+    "chat.parquetNoCodegen":
+      "Parquet datasets can be previewed here, but code generation needs CSV or JSON — the Python runtime has no Parquet reader.",
     "upload.remove": "Remove",
     "upload.rows": "rows",
     "upload.columns": "columns",
@@ -343,7 +346,9 @@ export const MESSAGES: Record<Locale, Record<MessageId, string>> = {
     "upload.badJson": "JSON မမှန်ကန်ပါ။",
     "upload.embedTooBig": "လေ့လာမှု run ထဲတွင် ထည့်၍ ပို့နိုင်လောက်အောင် ကြီးလွန်းပါသည် (အများဆုံး 256 KB)။ Workspace ထဲတွင် သိမ်းထားပါသည်။ သေးသော ဖိုင်ကို သုံးပါ။",
     "upload.parquetNote":
-      "Parquet ဖိုင်များကို စစ်ဆေးပြီး workspace ထဲတွင် သိမ်းထားပါသည်။ သို့သော် လေ့လာ၍ မရသေးပါ — ဆာဗာတွင် dataset တင်ရန် endpoint မရှိသေးသလို Python runtime တွင် Parquet reader ရှိမည်ဟုလည်း အာမမခံပါ။ CSV နှင့် JSON က အဆုံးထိ အလုပ်လုပ်ပါသည်။",
+      "Parquet ဖိုင်ကို သိမ်းထားပါသည်။ သို့သော် ဆာဗာက လေ့လာ၍ မရခဲ့ပါ (ဆာဗာ မရောက်နိုင်ခြင်း၊ သို့မဟုတ် ဖိုင် ဖတ်၍ မရခြင်း)။ ကော်လံနှင့် preview ရရန် dataset endpoint ရှိသော ဆာဗာ လိုအပ်ပါသည်။ CSV နှင့် JSON ကို browser ထဲတွင် လေ့လာနိုင်ပါသည်။",
+    "chat.parquetNoCodegen":
+      "Parquet dataset ကို ဤနေရာတွင် preview ကြည့်၍ ရပါသည်။ သို့သော် code ထုတ်ပေးရန် CSV သို့မဟုတ် JSON လိုအပ်ပါသည် — Python runtime တွင် Parquet reader မရှိပါ။",
     "upload.remove": "ဖယ်ရှားမည်",
     "upload.rows": "အတန်း",
     "upload.columns": "ကော်လံ",

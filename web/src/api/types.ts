@@ -182,6 +182,24 @@ export interface ApprovalListResponse {
   approvals: ApprovalRecord[];
 }
 
+/** One column of a Parquet schema, from POST /v1/datasets/analyze (Phase 19). */
+export interface DatasetAnalysisColumn {
+  name: string;
+  physical_type: string;
+  logical_type?: string | null;
+}
+
+/** Parquet analysis result, from POST /v1/datasets/analyze (Phase 19). */
+export interface DatasetAnalysis {
+  format: "parquet";
+  name?: string | null;
+  size_bytes: number;
+  num_rows: number;
+  num_row_groups: number;
+  columns: DatasetAnalysisColumn[];
+  sample_rows: Record<string, unknown>[];
+}
+
 /** Terminal states: the job will not change again. */
 export const TERMINAL_STATES: ReadonlySet<JobState> = new Set([
   "completed",

@@ -20,6 +20,7 @@
 
 #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 use crate::python_env::PythonEnvTemplate;
+#[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
 use nix::{
     errno::Errno,
     sys::signal::{kill, killpg, Signal},

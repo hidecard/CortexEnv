@@ -128,11 +128,21 @@ impl SupervisorGroupGuard {
     }
 
     fn kill_group(&self) {
-        use nix::{
-            sys::signal::{killpg, Signal},
-            unistd::Pid,
-        };
-        let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
+        // Linux only: kill the supervisor's whole process group so a
+        // helper that outlived its deadline dies with it. On other
+        // targets there is no process-group concept; the child itself
+        // is still killed on drop via `kill_on_drop(true)` on the
+        // Command, so the timeout backstop holds there too.
+        #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+        {
+            use nix::{
+                sys::signal::{killpg, Signal},
+                unistd::Pid,
+            };
+            let _ = killpg(Pid::from_raw(self.pid), Signal::SIGKILL);
+        }
+        #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+        let _ = self.pid;
     }
 }
 
@@ -212,6 +222,10 @@ pub(crate) async fn run_supervised(
         .stderr(Stdio::piped())
         .env_clear()
         .kill_on_drop(true);
+    // Unix only: put the supervisor in its own process group so the
+    // timeout backstop can kill the whole group. `process_group` does
+    // not exist on Windows; there the child alone is killed on drop.
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     command.process_group(0);
 
     let mut child = command.spawn().map_err(|error| {

@@ -42,6 +42,7 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
+#[cfg(target_os = "linux")]
 use sandbox_core::linux::SeccompProfile;
 use std::{env, ffi::OsString, path::PathBuf};
 
@@ -76,7 +77,10 @@ pub struct SupervisorArgs {
     /// profiles deny `execve`, so installing them first would make the
     /// exec itself fail (EPERM, exit 77) — and the helper binary
     /// installs its own profile right after exec, before running any
-    /// guest code. Defaults to the Python profile.
+    /// guest code. Defaults to the Python profile. Linux only: the
+    /// seccomp profile type does not exist off Linux, and the
+    /// supervisor refuses to run there anyway.
+    #[cfg(target_os = "linux")]
     pub seccomp_profile: SeccompProfile,
     /// When set, a pivot_root failure fails closed (exit 77) instead of
     /// falling back to the legacy layout with a warning. The runtime
@@ -107,6 +111,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
     let mut process_count: Option<u32> = None;
     let mut file_descriptors: Option<u64> = None;
     let mut cgroup_procs: Option<PathBuf> = None;
+    #[cfg(target_os = "linux")]
     let mut seccomp_profile = SeccompProfile::Python;
     let mut require_pivot = false;
     let mut check = false;
@@ -136,12 +141,26 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
             "--seccomp-profile" => {
                 let value = take_value(&mut items)
                     .and_then(|value| value.to_str().map(str::to_ascii_lowercase));
-                seccomp_profile = match value.as_deref() {
-                    Some("wasm") => SeccompProfile::Wasm,
-                    Some("python") => SeccompProfile::Python,
-                    Some("javascript") => SeccompProfile::JavaScript,
-                    _ => return None,
-                };
+                // Linux parses the profile into the supervisor args;
+                // off Linux the value is only validated (unknown
+                // profiles are still usage errors) and then discarded
+                // — the supervisor refuses to run there anyway.
+                #[cfg(target_os = "linux")]
+                {
+                    seccomp_profile = match value.as_deref() {
+                        Some("wasm") => SeccompProfile::Wasm,
+                        Some("python") => SeccompProfile::Python,
+                        Some("javascript") => SeccompProfile::JavaScript,
+                        _ => return None,
+                    };
+                }
+                #[cfg(not(target_os = "linux"))]
+                if !matches!(
+                    value.as_deref(),
+                    Some("wasm") | Some("python") | Some("javascript")
+                ) {
+                    return None;
+                }
             }
             "--memory-bytes" => {
                 memory_bytes =
@@ -174,6 +193,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
         process_count: process_count?,
         file_descriptors: file_descriptors?,
         cgroup_procs,
+        #[cfg(target_os = "linux")]
         seccomp_profile,
         require_pivot,
         check,
@@ -744,7 +764,9 @@ fn main() -> std::process::ExitCode {
     {
         let _ = args;
         eprintln!("cortexenv-supervisor: linux only");
-        std::process::ExitCode::from(EXIT_UNAVAILABLE)
+        // EXIT_UNAVAILABLE is 77, which fits in a u8; `ExitCode::from`
+        // only accepts u8, so the cast is exact, not truncating.
+        std::process::ExitCode::from(EXIT_UNAVAILABLE as u8)
     }
 }
 
@@ -795,6 +817,7 @@ mod tests {
             Some(PathBuf::from("/sys/fs/cgroup/x/cgroup.procs"))
         );
         assert!(!args.check);
+        #[cfg(target_os = "linux")]
         assert_eq!(args.seccomp_profile, SeccompProfile::Python);
         assert_eq!(
             args.runtime_args,
@@ -828,6 +851,7 @@ mod tests {
             "wasm",
         ]))
         .unwrap();
+        #[cfg(target_os = "linux")]
         assert_eq!(args.seccomp_profile, SeccompProfile::Wasm);
         assert!(parse_args(arg_strings(&[
             "cortexenv-supervisor",

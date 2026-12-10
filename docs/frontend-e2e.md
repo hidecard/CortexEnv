@@ -37,11 +37,13 @@ that prove the UI works.
   control labelled, analysis controls labelled, language switch updates
   `<html lang>`, brand title is a real `h1`, no horizontal overflow at
   390 px on login + analysis, artifact images carry `alt`.
-- `tests/e2e/upload.spec.ts` — browser upload flow (Phase 17): CSV
-  upload shows row/column counts + preview table, JSON upload the
-  same, bad file type and bad-Parquet files rejected with an error,
-  remove clears the file. Upload is client-side parsing
-  (`web/src/data/files.ts`); no server round-trip is involved.
+- `tests/e2e/upload.spec.ts` — browser upload flow (Phase 17, Parquet
+  analysis added Phase 19): CSV upload shows row/column counts +
+  preview table, JSON upload the same, Parquet upload is analysed by
+  the server (`POST /v1/datasets/analyze`) and shows its columns, row
+  count and preview, bad file type and bad-Parquet files rejected with
+  an error, remove clears the file. CSV/JSON upload is client-side
+  parsing (`web/src/data/files.ts`); Parquet needs the server round-trip.
 - `tests/e2e/stream.spec.ts` — live WebSocket streaming (Phase 18):
   a run's terminal status arrives as a real WS frame (tracked via a
   `window.WebSocket` wrapper installed before the app loads — the
@@ -196,5 +198,7 @@ kept for upgrades that are still rejected.
 
 ## What is still NOT covered
 
-- Parquet analysis, org/project endpoints, multi-user / multi-key
-  behaviour.
+- Org/project endpoints, multi-user / multi-key behaviour. (Parquet
+  analysis is covered since Phase 19; code generation for Parquet
+  datasets is still unavailable — the Python runtime has no Parquet
+  reader.)

@@ -25,7 +25,7 @@ The Linux child hardening primitive now maps the launching identity into a fresh
 
 **Recent Linux resource-control progress:** `ResourceLimits.cpu_quota_millis` defaults to `1000` (one CPU core), accepts 100–64,000 milli-CPUs, and maps to cgroup v2 `cpu.max` with a 100 ms period. `CORTEXENV_CGROUP_ROOT` enables per-execution Python cgroups; missing controller files fail closed before Python source runs. The variable must point to a writable delegated cgroup v2 subtree with the required controllers enabled.
 
-**Next roadmap priorities:** clear the external-beta blockers — independent security review, cgroup kernel evidence from a disposable VM, image-scan evidence from CI, and staging-host verification. Then the remaining TODO items: Parquet analysis in the web UI, incremental stdout streaming, and a warm worker pool. The stateful Jupyter kernel (cells sharing state through history replay) landed in Phase 15; OIDC federation and release signing are blocked on an external IdP and an operator-held key respectively.
+**Next roadmap priorities:** clear the external-beta blockers — independent security review, cgroup kernel evidence from a disposable VM, image-scan evidence from CI, and staging-host verification. Then the remaining TODO items: incremental stdout streaming, and a warm worker pool. Parquet analysis in the web UI landed in Phase 19 (server endpoint + preview). The stateful Jupyter kernel (cells sharing state through history replay) landed in Phase 15; OIDC federation and release signing are blocked on an external IdP and an operator-held key respectively.
 
 Repository: <https://github.com/hidecard/CortexEnv>
 
@@ -420,7 +420,7 @@ CortexEnv intentionally does not claim to be a production hostile-code boundary 
 - image-scan evidence from CI (Trivy step added; awaiting the first run)
 - staging-host verification, including the restricted-mode run on real deployment hardware
 - distributed quota accounting: the daily execution quota is durable and file-backed (Phase 14), but there is no cross-node coordination — per-principal request/concurrency buckets remain process-local, and two servers sharing one data directory would last-writer-win
-- incremental stdout/stderr streaming (the WebSocket sends job-status snapshots only; output appears when the run finishes) and Parquet analysis in the web UI
+- incremental stdout/stderr streaming (the WebSocket sends job-status snapshots only; output appears when the run finishes)
 
 The [security testing checklist](docs/security-testing.md) separates current automated checks from tests blocked on the child supervisor. It is a testing plan, not penetration-test certification.
 

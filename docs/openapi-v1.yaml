@@ -216,6 +216,71 @@ paths:
               schema: { $ref: '#/components/schemas/ProjectQuotaStatus' }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '404': { $ref: '#/components/responses/NotFound' }
+  /v1/projects/{id}/policy:
+    patch:
+      operationId: updateProjectPolicy
+      summary: Change a project's policy — name and quota limits (Phase 19)
+      description: >
+        The general policy-change endpoint (TODO 236). Only the project
+        owner or an Operator+ principal may change policy; anyone else
+        gets 404. At least one field must actually change, otherwise
+        400. Every change is recorded as a `project.policy_changed`
+        audit event with the acting principal and before/after values.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 256 }
+                daily_execution_limit: { type: integer, minimum: 0 }
+                storage_limit_bytes: { type: integer, minimum: 0 }
+      responses:
+        '200':
+          description: Updated project.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Project' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { $ref: '#/components/responses/NotFound' }
+  /v1/datasets/analyze:
+    post:
+      operationId: analyzeDataset
+      summary: Analyse an uploaded Parquet file — schema, rows, samples (Phase 19)
+      description: >
+        The Parquet analysis endpoint (TODO 370). Raw Parquet bytes in
+        the request body (max 10 MB, the web UI's per-file cap);
+        `X-Dataset-Name` echoes the file name. Returns the schema
+        (columns with physical/logical types), total row count, row
+        group count and up to 5 sample rows. Nothing is persisted, so
+        any authenticated principal may call it. Non-Parquet, truncated
+        or corrupt files are 400; past 10 MB is 413.
+      parameters:
+        - name: X-Dataset-Name
+          in: header
+          required: false
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/vnd.apache.parquet:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Parquet schema, row counts and sample rows.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DatasetAnalysis' }
+        '400': { $ref: '#/components/responses/InvalidRequest' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '413': { $ref: '#/components/responses/TooLarge' }
   /v1/agent/sessions:
     post:
       operationId: createAgentSession
@@ -368,7 +433,35 @@ components:
     CapacityUnavailable:
       description: No execution slot is available.
       content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
+    TooLarge:
+      description: Upload exceeds the size cap (10 MB for datasets).
+      content: { application/json: { schema: { $ref: '#/components/schemas/ErrorEnvelope' } } }
   schemas:
+    DatasetAnalysis:
+      type: object
+      description: Parquet schema, row counts and sample rows (Phase 19).
+      required: [format, size_bytes, num_rows, num_row_groups, columns, sample_rows]
+      properties:
+        format: { type: string, enum: [parquet] }
+        name: { type: [string, 'null'], description: 'Echo of the X-Dataset-Name header.' }
+        size_bytes: { type: integer, minimum: 0 }
+        num_rows: { type: integer, minimum: 0 }
+        num_row_groups: { type: integer, minimum: 0 }
+        columns:
+          type: array
+          items:
+            type: object
+            required: [name, physical_type]
+            properties:
+              name: { type: string }
+              physical_type: { type: string, description: 'INT64, BYTE_ARRAY, DOUBLE, BOOLEAN, …' }
+              logical_type: { type: [string, 'null'], description: 'String, Decimal(10, 2), … when the file carries one.' }
+        sample_rows:
+          type: array
+          maxItems: 5
+          items:
+            type: object
+            additionalProperties: true
     Project:
       type: object
       description: Org-scoped group of principals with its own quota (Phase 16).
