@@ -12,6 +12,17 @@
 //! `/dev/tcp` fail inside the guest. Job control is off (stdin is a
 //! pipe, not a terminal) and `setsid`/`setpgid` stay denied by the
 //! profile, so a script cannot escape its process group.
+//!
+//! On Windows the interpreter is resolved by `shell_executable()`,
+//! which searches `PATH` and then the standard Git for Windows
+//! locations (`C:\Program Files\Git\bin\bash.exe`,
+//! `...\usr\bin\bash.exe`). The `bash.exe` in
+//! `C:\Windows\System32` is the WSL launcher, not a POSIX shell —
+//! WSL has no installed distribution on the CI runners, so that
+//! candidate is skipped rather than spawned. If no usable shell is
+//! found the bare name is passed through and the spawn reports the
+//! existing `could not start Shell` error instead of running
+//! something broken.
 //! Do not use this adapter as protection against hostile code.
 
 use crate::child::run_child_process;
@@ -82,23 +93,157 @@ pub(crate) async fn execute_with_artifact_dir(
     .await
 }
 
-/// The shell binary: `CORTEXENV_SHELL` when set, else `bash`.
+/// The shell binary: `CORTEXENV_SHELL` when set, else `bash`,
+/// resolved to a concrete path by `resolve_shell_path`.
+///
+/// Resolution matters on Windows, where a bare `bash` would find
+/// the WSL launcher (`C:\Windows\System32\bash.exe`) first on
+/// `PATH` — WSL has no installed distribution on the CI runners,
+/// so that only produces a confusing "no installed distributions"
+/// failure. The resolved path is also what the Linux supervisor
+/// path wants: an absolute interpreter path.
 fn shell_executable() -> OsString {
     if let Some(executable) = std::env::var_os("CORTEXENV_SHELL") {
         if !executable.is_empty() {
-            return executable;
+            return resolve_shell_path(&executable);
         }
     }
-    OsString::from("bash")
+    resolve_shell_path(OsStr::new("bash"))
+}
+
+/// Resolve a shell name to a concrete binary path.
+///
+/// A name that already carries a path separator is returned
+/// unchanged (the spawn reports the existing missing-binary error
+/// if it does not exist). A bare name is searched on the parent
+/// `PATH` — skipping the WSL launcher on Windows — then, on
+/// Windows only, in the standard Git for Windows locations. When
+/// nothing is found the bare name is returned unchanged, so the
+/// spawn still reports the clear `could not start Shell` error
+/// instead of silently running something broken.
+fn resolve_shell_path(name: &OsStr) -> OsString {
+    let path = Path::new(name);
+    if path.components().count() > 1 {
+        return name.to_os_string();
+    }
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&search_path).collect();
+    if let Some(found) = find_shell_in_dirs(name, &dirs, &windows_system_dirs()) {
+        return found.into_os_string();
+    }
+    #[cfg(windows)]
+    {
+        for candidate in git_bash_candidates() {
+            if candidate.is_file() {
+                return candidate.into_os_string();
+            }
+        }
+    }
+    name.to_os_string()
+}
+
+/// Search `dirs` for a file named `name` (plus `name.exe` on
+/// Windows), skipping any directory listed in `skip_parents`.
+/// Returns the first candidate that is a file. Pure over its
+/// arguments, so the WSL-skip behaviour is unit-testable on any
+/// platform.
+fn find_shell_in_dirs(name: &OsStr, dirs: &[PathBuf], skip_parents: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        if skip_parents.iter().any(|skip| same_dir(dir, skip)) {
+            continue;
+        }
+        let mut exe = name.to_os_string();
+        exe.push(".exe");
+        let candidates = [dir.join(name), dir.join(exe)];
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Directory equality: case-insensitive on Windows (where
+/// `C:\Windows\System32` and `c:\windows\system32` are the same
+/// directory), exact elsewhere.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.as_os_str().to_string_lossy().to_lowercase()
+            == b.as_os_str().to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// The Windows system directories that hold the WSL launcher
+/// (`bash.exe` in System32 is WSL, not a POSIX shell). Empty on
+/// every other platform.
+fn windows_system_dirs() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut dirs = Vec::new();
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            let root = PathBuf::from(root);
+            dirs.push(root.join("System32"));
+            dirs.push(root.join("SysWOW64"));
+        }
+        dirs
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Git for Windows locations to try when `bash` is not on `PATH`:
+/// the install root from `ProgramFiles` (plus a hard-coded
+/// fallback when the variable is missing), `bash.exe` from
+/// `git.exe`'s own directory when Git is on `PATH` (covers a
+/// non-standard install), and the well-known `bin` / `usr\bin`
+/// layouts under the install root.
+#[cfg(windows)]
+fn git_bash_candidates() -> Vec<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(search_path) = std::env::var_os("PATH") {
+        let dirs: Vec<PathBuf> = std::env::split_paths(&search_path).collect();
+        if let Some(git) = find_shell_in_dirs(OsStr::new("git"), &dirs, &[]) {
+            if let Some(dir) = git.parent() {
+                // `git.exe` lives in `<root>\cmd` or `<root>\bin`.
+                candidates.push(dir.join("bash.exe"));
+                if let Some(root) = dir.parent() {
+                    candidates.push(root.join("bin").join("bash.exe"));
+                    candidates.push(root.join("usr").join("bin").join("bash.exe"));
+                }
+            }
+        }
+    }
+    let mut bases: Vec<PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(value) = std::env::var_os(key) {
+            bases.push(PathBuf::from(value));
+        }
+    }
+    bases.push(PathBuf::from(r"C:\Program Files"));
+    bases.push(PathBuf::from(r"C:\Program Files (x86)"));
+    for base in bases {
+        candidates.push(base.join("Git").join("bin").join("bash.exe"));
+        candidates.push(base.join("Git").join("usr").join("bin").join("bash.exe"));
+    }
+    candidates
 }
 
 /// Flags for the interpreter: bash gets `--noprofile --norc -s`
 /// (no startup files are sourced); any other shell gets plain `-s`,
 /// because `--noprofile`/`--norc` are bash-only and e.g. dash rejects
-/// them with "Illegal option".
+/// them with "Illegal option". The stem is used so `bash.exe` on
+/// Windows still gets the bash flags.
 fn shell_args(interpreter: &OsStr) -> Vec<&'static str> {
     let name = Path::new(interpreter)
-        .file_name()
+        .file_stem()
         .and_then(std::ffi::OsStr::to_str);
     match name {
         Some("bash") => vec!["--noprofile", "--norc", "-s"],
@@ -294,7 +439,18 @@ mod tests {
     #[tokio::test]
     async fn shell_executable_override_is_honoured() {
         let saved = std::env::var_os("CORTEXENV_SHELL");
-        std::env::set_var("CORTEXENV_SHELL", "/bin/sh");
+        // The override must name a shell that exists on this
+        // platform: `/bin/sh` on POSIX, the resolved Git Bash on
+        // Windows (where `/bin/sh` does not exist and a bare `bash`
+        // would find the WSL launcher). A valid override also keeps
+        // this test harmless to the tests running in parallel, which
+        // read the same variable: they just run under a different
+        // working shell for the duration.
+        #[cfg(windows)]
+        let override_shell = shell_executable();
+        #[cfg(not(windows))]
+        let override_shell = OsString::from("/bin/sh");
+        std::env::set_var("CORTEXENV_SHELL", &override_shell);
         let result = crate::Runtime::default()
             .execute(request("echo via-sh\n"))
             .await
@@ -305,6 +461,78 @@ mod tests {
         }
         assert_eq!(result.exit_code, Some(0), "{result:?}");
         assert_eq!(result.stdout, "via-sh\n");
+    }
+
+    /// Resolution finds a named binary on the search path.
+    #[test]
+    fn shell_resolution_finds_named_binary_on_path() {
+        let dir =
+            std::env::temp_dir().join(format!("cortexenv-shell-resolve-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bash = dir.join("bash");
+        std::fs::write(&bash, b"#!/bin/sh\n").unwrap();
+        let found = find_shell_in_dirs(OsStr::new("bash"), &[dir.clone()], &[]);
+        assert_eq!(found, Some(bash));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Resolution returns nothing when the binary is nowhere on the
+    /// search path (the caller then passes the bare name through and
+    /// the spawn reports the missing-binary error).
+    #[test]
+    fn shell_resolution_returns_none_when_nothing_found() {
+        let found = find_shell_in_dirs(
+            OsStr::new("bash"),
+            &[PathBuf::from("/definitely/not/here")],
+            &[],
+        );
+        assert_eq!(found, None);
+    }
+
+    /// A `bash` under a skipped directory must not win over a real
+    /// one later on the path. This mirrors the Windows WSL case:
+    /// `bash.exe` in System32 is the WSL launcher, not a POSIX
+    /// shell, and must be skipped in favour of Git Bash.
+    #[test]
+    fn shell_resolution_skips_listed_system_directories() {
+        let base =
+            std::env::temp_dir().join(format!("cortexenv-shell-skip-{}", uuid::Uuid::new_v4()));
+        let system = base.join("System32");
+        let real = base.join("gitbin");
+        std::fs::create_dir_all(&system).unwrap();
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(system.join("bash"), b"x").unwrap();
+        std::fs::write(real.join("bash"), b"x").unwrap();
+        let found = find_shell_in_dirs(
+            OsStr::new("bash"),
+            &[system, real.clone()],
+            &[base.join("System32")],
+        );
+        assert_eq!(found, Some(real.join("bash")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// On Windows the resolved shell must never be the WSL launcher:
+    /// it lives in System32 and has no distribution on the CI
+    /// runners. Runs only where it matters (Windows); on other
+    /// platforms the pure `find_shell_in_dirs` tests above cover
+    /// the skip behaviour.
+    #[cfg(windows)]
+    #[test]
+    fn shell_resolution_never_returns_the_wsl_launcher() {
+        let resolved = shell_executable();
+        let path = PathBuf::from(&resolved);
+        assert!(
+            path.is_file(),
+            "no usable bash found on Windows: {resolved:?}"
+        );
+        let system_dirs = windows_system_dirs();
+        assert!(
+            !path.parent().map_or(false, |parent| system_dirs
+                .iter()
+                .any(|dir| same_dir(parent, dir))),
+            "resolved shell must not be the WSL launcher in System32: {resolved:?}"
+        );
     }
 
     /// Save the supervisor-related env vars so a dispatch test that

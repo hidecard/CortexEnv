@@ -9,7 +9,7 @@
 | `wasm` | Wasmtime 51 (out-of-process `cortexenv-wasm-helper` when the Linux supervisor is enabled; in-process in trusted mode) | wasmtime 51.0.1 (locked in `Cargo.lock`; a test pins the profile string to the lockfile) | Hexadecimal module bytes | Yes | Yes, per-execution epoch deadline | Yes, guest linear memory | No filesystem: WASI preopens nothing, no host paths visible | `ResourceLimits::default()` except `process_count: 1` (guests spawn no OS processes) | `deny` | No |
 | `javascript` | `deno_core` (out-of-process `cortexenv-js-helper` when the Linux supervisor is enabled; in-process in trusted mode) | deno_core 0.338.0 (locked in `Cargo.lock`; a test pins the profile string to the lockfile) | UTF-8 source text | Yes | Yes, deadline/interrupt behavior | No hard RSS limit; RLIMIT_AS floored to 2 TiB for V8's virtual reservations when supervised (cgroup bounds RSS where configured); no OS memory limit in-process | No filesystem: no host paths visible, no file ops exposed | `ResourceLimits::default()` except `process_count: 1` | `deny` | No |
 | `python` | `python3` | python3 (system interpreter; see `docs/python-environment.md`) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Supervised: ephemeral `/workspace` (64 MiB) + `/tmp` (16 MiB) tmpfs only, `/usr` read-only; trusted mode: host cwd, no host paths beyond it | `ResourceLimits::default()` (5 s timeout, 128 MiB memory, 32 processes, 64 fds, 1 MiB output per stream) | `deny` | No |
-| `shell` | `bash` (`CORTEXENV_SHELL` override; `--noprofile --norc -s`, source on stdin) | bash (system shell; NOT pinned in `Cargo.lock` — the profile string is the interpreter selector, like Python) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python: supervised ephemeral `/workspace` + `/tmp` tmpfs, `/usr` read-only; trusted mode host cwd | `ResourceLimits::default()` (same as Python) | `deny` | No |
+| `shell` | `bash` (`CORTEXENV_SHELL` override; `--noprofile --norc -s`, source on stdin; on Windows resolved to Git Bash — `PATH` first, then the standard Git for Windows locations, never the WSL launcher in System32) | bash (system shell; NOT pinned in `Cargo.lock` — the profile string is the interpreter selector, like Python) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python: supervised ephemeral `/workspace` + `/tmp` tmpfs, `/usr` read-only; trusted mode host cwd | `ResourceLimits::default()` (same as Python) | `deny` | No |
 
 The per-runtime defaults are exposed as data: `Runtime::default_limits(language)`
 returns the profile's `default_limits`, and `RuntimeProfile` also carries
@@ -30,7 +30,15 @@ environment template (`docs/python-environment.md`). Shell starts a
 fresh `bash --noprofile --norc -s` per execution (source on stdin,
 cleared environment except `PATH=/usr/bin:/bin`, no startup files
 sourced); `CORTEXENV_SHELL` overrides the binary, and a non-bash shell
-gets plain `-s` because `--noprofile`/`--norc` are bash-only. Shell
+gets plain `-s` because `--noprofile`/`--norc` are bash-only. On
+Windows the binary is resolved, not taken as a bare `bash`: `PATH`
+first (skipping the WSL launcher in System32 — WSL has no
+distribution on the CI runners), then the standard Git for Windows
+locations, derived from `git.exe` on `PATH` or `ProgramFiles`
+(`C:\Program Files\Git\bin\bash.exe`,
+`C:\Program Files\Git\usr\bin\bash.exe`); if no usable shell is
+found the spawn reports the clear `could not start Shell` error
+instead of running WSL. Shell
 shares Python's child machinery (`crates/sandbox-runtime/src/child.rs`)
 and the Shell seccomp allowlist (Python's syscall set as a separate
 named profile, so it can diverge later); `/dev/tcp` and `socket` are
