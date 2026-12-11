@@ -475,16 +475,15 @@ mod tests {
         assert!(matches!(error, SandboxError::InvalidRequest(_)));
     }
 
-    /// Regression for the V8 init race (see `JS_RUNTIME_INIT`): one
-    /// isolate is created and dropped on the main thread first, then
-    /// two isolates are created concurrently. Without the warmup this
-    /// segfaults; with it the pair is safe.
+    /// Regression for the V8 init race (see `JS_RUNTIME_INIT`): the
+    /// one-time warmup runs first (through the same `Once` every
+    /// execution path uses — a bare warmup here could itself race a
+    /// parallel test's first isolate), then two isolates are created
+    /// concurrently. Without the warmup this segfaults; with it the
+    /// pair is safe.
     #[test]
     fn concurrent_isolates_are_safe_after_one_time_init() {
-        {
-            let mut warmup = JsRuntime::new(RuntimeOptions::default());
-            warmup.execute_script("<warmup>", "1 + 1;").unwrap();
-        }
+        ensure_js_initialized();
         let run = || {
             let mut runtime = JsRuntime::new(RuntimeOptions::default());
             runtime.execute_script("<repro>", "1 + 1;").unwrap();

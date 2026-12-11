@@ -49,10 +49,12 @@
 //! memory backstop (the isolate itself enforces no memory limit, just
 //! like the in-process adapter).
 //!
-//! The Phase 11 V8 snapshot-init race does not apply here: the helper
-//! creates exactly one isolate, on its main thread, and no other thread
-//! creates one — there is no concurrent isolate creation to race. The
-//! one-time warmup in the in-process adapter is therefore not needed.
+//! The Phase 11 V8 snapshot-init race is guarded here too: production
+//! creates exactly one isolate on the main thread, but the unit tests
+//! call `execute` concurrently from several test threads in one
+//! process. `execute` therefore runs the same one-time warmup as the
+//! in-process adapter before creating its isolate (CI run 74 segfaulted
+//! in these tests without it).
 
 use deno_core::{op2, JsRuntime, RuntimeOptions};
 use serde::{Deserialize, Serialize};
@@ -172,8 +174,28 @@ const CONSOLE_BOOTSTRAP: &str = r#"
     });
     "#;
 
+/// One-time V8/snapshot initialization, mirroring the in-process
+/// adapter (`sandbox-runtime::javascript::JS_RUNTIME_INIT`).
+///
+/// Creating two `deno_core` isolates concurrently on threads that have
+/// never created one segfaults (SIGSEGV): a one-time lazy
+/// initialization race in the V8 snapshot/platform setup. Production
+/// runs one isolate on the main thread, but the unit tests call
+/// `execute` from parallel test threads, and CI run 74 crashed exactly
+/// there. Forcing one throwaway isolate first, under a lock, makes
+/// later concurrent creation safe.
+static JS_RUNTIME_INIT: std::sync::Once = std::sync::Once::new();
+
+fn ensure_js_initialized() {
+    JS_RUNTIME_INIT.call_once(|| {
+        let mut warmup = JsRuntime::new(RuntimeOptions::default());
+        let _ = warmup.execute_script("<sandbox-init>", "1;");
+    });
+}
+
 /// Run one script synchronously and report the outcome.
 fn execute(request: &HelperRequest) -> HelperResult {
+    ensure_js_initialized();
     let started = Instant::now();
     let timed_out = Arc::new(AtomicBool::new(false));
 
@@ -377,6 +399,21 @@ mod tests {
         assert_eq!(result.exit_code, None);
         assert!(result.stderr.contains("execution timed out"));
         assert!(result.duration_ms < 2_000, "worker did not stop promptly");
+    }
+
+    /// Regression (CI run 74): parallel test threads calling `execute`
+    /// concurrently segfaulted on first isolate creation. The
+    /// `JS_RUNTIME_INIT` warmup in `execute` must make this safe.
+    #[test]
+    fn concurrent_execute_calls_are_safe() {
+        let handles: Vec<_> = (0..4)
+            .map(|_| std::thread::spawn(|| execute(&request("console.log('x');", 5_000, 1_024))))
+            .collect();
+        for handle in handles {
+            let result = handle.join().unwrap();
+            assert_eq!(result.exit_code, Some(0));
+            assert_eq!(result.stdout, "x\n");
+        }
     }
 
     #[test]
