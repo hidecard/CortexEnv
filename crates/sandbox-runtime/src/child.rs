@@ -428,15 +428,28 @@ impl Drop for ProcessGroupGuard {
 }
 
 #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
-pub(crate) struct ProcessGroupGuard;
+pub(crate) struct ProcessGroupGuard {
+    /// The cgroup/workspace admission, kept alive until the guard
+    /// drops. The workspace is a `TempDir`: it must outlive the
+    /// child, which runs with it as its working directory, and
+    /// artifacts are collected from it only after the child exits.
+    /// Phase 21 (CI run 71): this guard used to drop the admission
+    /// at creation, deleting the workspace mid-execution on Windows,
+    /// so a guest file write failed, the exit code went non-zero,
+    /// and no artifacts were collected
+    /// (`sync_execute_collects_requested_artifacts` 0 instead of 1).
+    /// The Linux guard already kept it; this one now does too.
+    #[allow(dead_code)]
+    admission: Option<ExecutionAdmission>,
+}
 
 #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
 impl ProcessGroupGuard {
     pub(crate) fn new(
         _pid: Option<u32>,
-        _admission: Option<ExecutionAdmission>,
+        admission: Option<ExecutionAdmission>,
     ) -> Result<Self, SandboxError> {
-        Ok(Self)
+        Ok(Self { admission })
     }
 }
 
@@ -527,6 +540,18 @@ fn captured_text(capture: &Mutex<Vec<u8>>, limit: usize) -> String {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
+    // Phase 21 (CI run 71): on Windows the C runtime and CPython
+    // translate `\n` to `\r\n` when a program writes text to a pipe,
+    // so the same program reported `hello\r\n` on Windows and
+    // `hello\n` on Linux. The API promises one spelling, so the
+    // Windows translation is undone here — the one place every
+    // out-of-process runtime's stdout/stderr becomes text. Linux
+    // output stays byte-faithful: a program that deliberately emits
+    // `\r\n` keeps it. (WASM/JS are unaffected: their helpers capture
+    // guest output in-process, never through OS text-mode pipes.)
+    if cfg!(windows) {
+        text = collapse_crlf(&text);
+    }
     if text.len() > limit {
         let mut end = limit;
         while !text.is_char_boundary(end) {
@@ -535,6 +560,13 @@ fn captured_text(capture: &Mutex<Vec<u8>>, limit: usize) -> String {
         text.truncate(end);
     }
     text
+}
+
+/// Collapse CRLF pairs to LF, keeping a lone `\r` (progress output)
+/// intact. Pure helper so the rule is unit-testable on every
+/// platform; only called on Windows, from `captured_text`.
+fn collapse_crlf(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 /// Supervisor-binary resolution shared by the child-process adapters
@@ -642,5 +674,45 @@ pub(crate) fn parse_linux_sandbox_setting(value: Option<&str>) -> Result<bool, S
         None | Some("") | Some("0") | Some("false") => Ok(false),
         Some("1") | Some("true") => Ok(true),
         _ => Err(SandboxError::Isolation),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collapse_crlf_collapses_pairs_and_keeps_lone_cr() {
+        assert_eq!(collapse_crlf("hello\r\n"), "hello\n");
+        assert_eq!(collapse_crlf("a\r\nb\r\n"), "a\nb\n");
+        assert_eq!(collapse_crlf("a\rb\n"), "a\rb\n");
+        assert_eq!(collapse_crlf("no newlines"), "no newlines");
+        assert_eq!(collapse_crlf(""), "");
+    }
+
+    /// Phase 21 (CI run 71): the non-Linux guard dropped the
+    /// admission at creation, deleting the execution workspace while
+    /// the child still ran in it — guest file writes failed and no
+    /// artifacts were collected on Windows. The guard must keep the
+    /// workspace alive until it drops (after artifact collection).
+    /// Linux-only by construction: the Linux guard keeps the
+    /// admission in its struct already, and its `new` needs a live
+    /// pid; this test targets the Windows/macOS path.
+    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    #[test]
+    fn process_group_guard_keeps_workspace_alive_until_drop() {
+        let workspace = ExecutionWorkspace::new().expect("workspace");
+        let root = workspace.root().to_path_buf();
+        let admission = ExecutionAdmission::Workspace(workspace);
+        let guard = ProcessGroupGuard::new(None, Some(admission)).expect("guard");
+        assert!(
+            root.exists(),
+            "workspace must survive guard creation: the child still runs in it"
+        );
+        drop(guard);
+        assert!(
+            !root.exists(),
+            "workspace must be removed when the guard drops"
+        );
     }
 }

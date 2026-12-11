@@ -5878,7 +5878,12 @@ mod tests {
             "schema_version": "v1",
             "id": Uuid::new_v4(),
             "runtime": "python",
-            "code": "open('report.csv', 'w').write('a,b\\n1,2\\n')",
+            // Binary mode on purpose (Phase 21): Python text mode
+            // translates `\n` to `\r\n` when writing on Windows, which
+            // is unrelated to artifact collection; binary mode keeps
+            // the asserted bytes identical on every platform. Artifact
+            // bytes are user data and stay byte-faithful.
+            "code": "open('report.csv', 'wb').write(b'a,b\\n1,2\\n')",
             "artifacts": [{"path": "report.csv", "media_type": "text/csv"}],
             "target": "local"
         });

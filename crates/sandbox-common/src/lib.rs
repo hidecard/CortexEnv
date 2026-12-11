@@ -176,9 +176,12 @@ pub struct ExecutionResult {
     pub id: Uuid,
     /// Exit status.
     pub exit_code: Option<i32>,
-    /// Captured standard output.
+    /// Captured standard output. Line endings are normalized to
+    /// `\n` on Windows, where the C runtime and CPython translate
+    /// `\n` to `\r\n` when writing to a pipe (Phase 21); Linux
+    /// output is byte-faithful.
     pub stdout: String,
-    /// Captured standard error.
+    /// Captured standard error (same line-ending rule as `stdout`).
     pub stderr: String,
     /// Whether the deadline was exceeded.
     pub timed_out: bool,
