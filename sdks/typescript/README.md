@@ -98,7 +98,8 @@ Developer.
 | `streamUrl(jobId)` | — | `ws(s)://…/v1/stream?id=…` |
 
 `ExecuteOptions`: `code` (required), `runtime` (`python` default |
-`javascript` | `wasm`), `mode` (`analyze` default | `script`),
+`javascript` | `wasm` | `shell` | `typescript` | `r` | `julia` |
+`c` | `cpp` | `go` | `rust`), `mode` (`analyze` default | `script`),
 `limits` (partial `ResourceLimits`, merged over `DEFAULT_LIMITS`),
 `idempotencyKey` (async only), `artifacts` (see below).
 
