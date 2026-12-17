@@ -1,4 +1,5 @@
-//! Language runtime adapters for WebAssembly, JavaScript, Python, and Shell.
+//! Language runtime adapters for WebAssembly, JavaScript, TypeScript,
+//! Python, Shell, R, Julia, and the C/C++/Go/Rust build profiles.
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -13,7 +14,9 @@ use std::{
 };
 use tokio::time::sleep;
 
+mod build;
 mod child;
+mod interpreted;
 mod javascript;
 mod python;
 mod python_env;
@@ -98,7 +101,49 @@ const fn single_process_limits() -> ResourceLimits {
     }
 }
 
-const RUNTIME_PROFILES: [RuntimeProfile; 5] = [
+/// R defaults: interpreter startup + package loads need more than
+/// the 5 s / 128 MiB global default (Phase 25).
+const fn r_limits() -> ResourceLimits {
+    ResourceLimits {
+        timeout_ms: 10_000,
+        cpu_quota_millis: 1_000,
+        memory_bytes: 512 * 1024 * 1024,
+        process_count: 32,
+        file_descriptors: 64,
+        output_bytes: 1024 * 1024,
+    }
+}
+
+/// Julia defaults: JIT compilation of even a hello-world takes
+/// seconds and the runtime reserves a large virtual arena, so the
+/// deadline and `RLIMIT_AS` ceiling start higher (Phase 25).
+const fn julia_limits() -> ResourceLimits {
+    ResourceLimits {
+        timeout_ms: 30_000,
+        cpu_quota_millis: 1_000,
+        memory_bytes: 2 * 1024 * 1024 * 1024,
+        process_count: 32,
+        file_descriptors: 64,
+        output_bytes: 1024 * 1024,
+    }
+}
+
+/// Build-profile defaults: one deadline covers compile + run, the
+/// compiler driver spawns sub-tools (cc1/as/ld, Go compile/link
+/// actions), and compiler virtual memory exceeds the 128 MiB
+/// global default (Phase 25).
+const fn build_limits() -> ResourceLimits {
+    ResourceLimits {
+        timeout_ms: 30_000,
+        cpu_quota_millis: 1_000,
+        memory_bytes: 1024 * 1024 * 1024,
+        process_count: 128,
+        file_descriptors: 256,
+        output_bytes: 1024 * 1024,
+    }
+}
+
+const RUNTIME_PROFILES: [RuntimeProfile; 11] = [
     RuntimeProfile {
         language: Language::Wasm,
         runtime: "wasmtime",
@@ -185,6 +230,105 @@ const RUNTIME_PROFILES: [RuntimeProfile; 5] = [
         network: "deny",
         hostile_code_boundary: false,
     },
+    RuntimeProfile {
+        language: Language::R,
+        runtime: "Rscript",
+        pinned_version: "Rscript (system interpreter)",
+        input: RuntimeInput::SourceText,
+        // Child `Rscript --vanilla -` behind the supervisor in
+        // restricted mode (R seccomp allowlist), direct in trusted
+        // mode. The interpreter is a host install, not bundled: a
+        // missing Rscript is a clear runtime error. Restricted mode
+        // additionally needs it under /usr (rootfs binds only /usr).
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: r_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
+    RuntimeProfile {
+        language: Language::Julia,
+        runtime: "julia",
+        pinned_version: "julia (system interpreter)",
+        input: RuntimeInput::SourceText,
+        // Child `julia --startup-file=no --history-file=no -` behind
+        // the supervisor in restricted mode (Julia seccomp
+        // allowlist), direct in trusted mode. Host install, not
+        // bundled; depot stays in the workspace. Restricted mode
+        // needs the interpreter under /usr.
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: julia_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
+    RuntimeProfile {
+        language: Language::C,
+        runtime: "gcc",
+        pinned_version: "gcc (system compiler)",
+        input: RuntimeInput::SourceText,
+        // Compile-and-run: bash wrapper writes main.c, runs gcc,
+        // execs ./prog, behind the supervisor in restricted mode
+        // (Build seccomp allowlist), direct in trusted mode.
+        // Linux-only; host toolchain, not bundled.
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: build_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
+    RuntimeProfile {
+        language: Language::Cpp,
+        runtime: "g++",
+        pinned_version: "g++ (system compiler)",
+        input: RuntimeInput::SourceText,
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: build_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
+    RuntimeProfile {
+        language: Language::Go,
+        runtime: "go",
+        pinned_version: "go (system toolchain)",
+        input: RuntimeInput::SourceText,
+        // Single-file `go build`, stdlib only, GOPROXY=off,
+        // workspace-local GOCACHE/GOPATH. Restricted mode needs the
+        // toolchain under /usr and the build cache fits the 64 MiB
+        // workspace tmpfs, which a cold cache may exceed.
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: build_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
+    RuntimeProfile {
+        language: Language::Rust,
+        runtime: "rustc",
+        pinned_version: "rustc (system compiler)",
+        input: RuntimeInput::SourceText,
+        // Single-file rustc, edition 2021, no Cargo project or
+        // crates. Restricted mode needs rustc + its sysroot under
+        // /usr (distro package, not a home rustup install).
+        child_process: true,
+        timeout: true,
+        memory_limit: true,
+        filesystem_policy: "supervised: ephemeral /workspace (64 MiB) + /tmp (16 MiB) tmpfs only, /usr read-only; trusted mode: host cwd, no host paths beyond it",
+        default_limits: build_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
 ];
 
 /// Return the capabilities of all currently registered runtime adapters.
@@ -231,7 +375,8 @@ impl Runtime {
         runtime_profile(language).map(|profile| profile.default_limits.clone())
     }
 
-    /// Execute a request. WASM `code` is a hex-encoded module; JavaScript, TypeScript, Python, and Shell `code` is source text.
+    /// Execute a request. WASM `code` is a hex-encoded module; every
+    /// other language's `code` is source text.
     pub async fn execute(
         &self,
         request: ExecutionRequest,
@@ -256,8 +401,14 @@ impl Runtime {
         // health/metrics in `restricted` mode while execution stays
         // fail-closed until the supervisor is available.
         let supervisor_available = match request.language {
-            Language::Python => child::linux_supervisor_enabled(),
-            Language::Shell => child::linux_supervisor_enabled(),
+            Language::Python
+            | Language::Shell
+            | Language::R
+            | Language::Julia
+            | Language::C
+            | Language::Cpp
+            | Language::Go
+            | Language::Rust => child::linux_supervisor_enabled(),
             Language::Wasm => wasm::supervised_available(),
             Language::JavaScript => javascript::supervised_available(),
             Language::TypeScript => javascript::supervised_available(),
@@ -271,6 +422,12 @@ impl Runtime {
             Language::TypeScript => self.execute_javascript(request).await,
             Language::Python => python::execute_with_artifact_dir(&request, artifact_dir).await,
             Language::Shell => shell::execute_with_artifact_dir(&request, artifact_dir).await,
+            Language::R | Language::Julia => {
+                interpreted::execute_with_artifact_dir(&request, artifact_dir).await
+            }
+            Language::C | Language::Cpp | Language::Go | Language::Rust => {
+                build::execute_with_artifact_dir(&request, artifact_dir).await
+            }
         }
     }
 
@@ -343,7 +500,7 @@ mod tests {
 
     #[test]
     fn discovers_all_registered_runtime_profiles() {
-        assert_eq!(runtime_profiles().len(), 5);
+        assert_eq!(runtime_profiles().len(), 11);
         assert_eq!(
             Runtime::profile(Language::Wasm).unwrap().runtime,
             "wasmtime"
@@ -365,6 +522,20 @@ mod tests {
         assert_eq!(typescript.runtime, "deno_core + deno_ast");
         assert!(typescript.child_process);
         assert!(!typescript.hostile_code_boundary);
+        for (language, runtime) in [
+            (Language::R, "Rscript"),
+            (Language::Julia, "julia"),
+            (Language::C, "gcc"),
+            (Language::Cpp, "g++"),
+            (Language::Go, "go"),
+            (Language::Rust, "rustc"),
+        ] {
+            let profile = Runtime::profile(language).unwrap();
+            assert_eq!(profile.runtime, runtime);
+            assert!(profile.child_process);
+            assert!(profile.memory_limit);
+            assert!(!profile.hostile_code_boundary);
+        }
     }
 
     #[test]
@@ -381,13 +552,14 @@ mod tests {
                 "{:?} needs a pinned version",
                 profile.language
             );
-            assert_eq!(profile.default_limits.timeout_ms, global.timeout_ms);
-            assert_eq!(profile.default_limits.memory_bytes, global.memory_bytes);
+            // Phase 25 profiles (R/Julia/build) deliberately start
+            // above the global deadline/memory/fd defaults —
+            // interpreter startup, JIT, and compile+run do not fit
+            // 5 s / 128 MiB. Everything else matches the global.
+            assert!(profile.default_limits.timeout_ms >= global.timeout_ms);
+            assert!(profile.default_limits.memory_bytes >= global.memory_bytes);
             assert_eq!(profile.default_limits.output_bytes, global.output_bytes);
-            assert_eq!(
-                profile.default_limits.file_descriptors,
-                global.file_descriptors
-            );
+            assert!(profile.default_limits.file_descriptors >= global.file_descriptors);
             assert_eq!(
                 profile.default_limits.cpu_quota_millis,
                 global.cpu_quota_millis
@@ -414,6 +586,22 @@ mod tests {
             "JavaScript guests spawn no OS processes"
         );
         assert_eq!(Runtime::default_limits(Language::Python).unwrap(), global);
+        assert_eq!(
+            Runtime::profile(Language::Julia)
+                .unwrap()
+                .default_limits
+                .timeout_ms,
+            30_000,
+            "Julia JIT startup needs a longer default deadline"
+        );
+        for language in [Language::C, Language::Cpp, Language::Go, Language::Rust] {
+            let limits = Runtime::profile(language).unwrap().default_limits.clone();
+            assert_eq!(
+                limits.timeout_ms, 30_000,
+                "{language:?} compile+run deadline"
+            );
+            assert_eq!(limits.process_count, 128, "{language:?} compiler sub-tools");
+        }
     }
 
     #[test]
@@ -476,6 +664,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn wasm_execution_is_interrupted_at_deadline() {
+        let _env_guard = crate::child::env_read_lock();
         // A minimal module whose _start function loops forever.
         let infinite_loop = concat!(
             "0061736d01000000",
@@ -563,6 +752,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn wasm_slow_compile_with_tiny_timeout_reports_timed_out() {
+        let _env_guard = crate::child::env_read_lock();
         let code = many_function_module(1_000);
         let started = std::time::Instant::now();
         let result = tokio::time::timeout(
@@ -589,6 +779,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn wasm_many_function_module_completes_with_generous_timeout() {
+        let _env_guard = crate::child::env_read_lock();
         let code = many_function_module(1_000);
         let result = tokio::time::timeout(
             std::time::Duration::from_secs(120),
@@ -641,6 +832,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn wasm_dispatch_uses_the_supervisor_when_enabled() {
+        let _env_guard = crate::child::env_write_lock();
         let Some(supervisor) = child::supervisor_binary() else {
             if require_supervisor() {
                 panic!(
@@ -696,6 +888,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn javascript_dispatch_uses_the_supervisor_when_enabled() {
+        let _env_guard = crate::child::env_write_lock();
         let Some(supervisor) = child::supervisor_binary() else {
             if require_supervisor() {
                 panic!(
@@ -743,6 +936,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn javascript_executes_in_restricted_mode_behind_supervisor() {
+        let _env_guard = crate::child::env_write_lock();
         let Some(supervisor) = child::supervisor_binary() else {
             if require_supervisor() {
                 panic!(

@@ -284,6 +284,7 @@ mod tests {
     /// finished on its own (30 s sleep, 500 ms timeout, 15 s guard).
     #[tokio::test]
     async fn python_sleep_past_timeout_reports_timed_out_quickly() {
+        let _env_guard = crate::child::env_read_lock();
         let mut req = request("import time\ntime.sleep(30)\n");
         req.limits.timeout_ms = 500;
         let started = std::time::Instant::now();
@@ -385,6 +386,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervisor_mode_uses_rootless_linux_namespaces_when_available() {
+        let _env_guard = crate::child::env_read_lock();
         use std::os::unix::fs::MetadataExt;
 
         let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
@@ -497,6 +499,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_network_is_denied() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "import socket\n\
              try:\n    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)\n    print('tcp_socket=created')\nexcept OSError as e:\n    print('tcp_socket=denied:' + str(e.errno))\n\
@@ -530,6 +533,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_fd_exhaustion_is_contained() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.file_descriptors = 64;
         limits.timeout_ms = 5_000;
@@ -552,6 +556,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_mount_boundary_is_enforced() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "def try_write(path):\n    try:\n        open(path, 'w').write('x')\n        return 'ok'\n    except OSError as e:\n        return 'denied:' + str(e.errno)\nprint('usr=' + try_write('/usr/cortexenv-mount-test'))\nprint('sys=' + try_write('/sys/cortexenv-mount-test'))\nprint('workspace=' + try_write('/workspace/cortexenv-mount-test'))",
         )
@@ -568,6 +573,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_disk_quota_is_enforced() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.timeout_ms = 30_000;
         let Some(result) = supervised_with_limits(
@@ -589,6 +595,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_proxy_env_is_not_inherited() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) =
             supervised("import os\nprint('env_keys=' + ','.join(sorted(os.environ.keys())))").await
         else {
@@ -622,6 +629,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_seccomp_denies_mount_and_ptrace() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "import ctypes\nlibc = ctypes.CDLL('libc.so.6', use_errno=True)\n\
              rc = libc.mount(None, None, None, 0, None)\nprint('mount_errno=' + str(ctypes.get_errno() if rc == -1 else 0))\n\
@@ -645,6 +653,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_capabilities_are_dropped() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "caps = {}\nfor line in open('/proc/self/status'):\n    if line.startswith('Cap'):\n        key, value = line.split(':')\n        caps[key.strip()] = value.strip()\nprint('cap_eff=' + caps.get('CapEff', '?'))\nprint('cap_bnd=' + caps.get('CapBnd', '?'))",
         )
@@ -668,6 +677,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_cpu_exhaustion_times_out() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.timeout_ms = 500;
         let Some(result) = supervised_with_limits("while True:\n    pass", limits).await else {
@@ -680,6 +690,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_memory_exhaustion_is_contained() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.memory_bytes = 64 * 1024 * 1024;
         limits.timeout_ms = 10_000;
@@ -699,6 +710,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_output_flood_is_truncated() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.output_bytes = 32;
         let Some(result) = supervised_with_limits("print('x' * 100000)", limits).await else {
@@ -711,6 +723,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_fork_bomb_is_contained() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.timeout_ms = 1_000;
         let Some(result) = supervised_with_limits(
@@ -743,6 +756,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_child_crash_does_not_break_runtime() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(crash) = supervised("import os; os.abort()").await else {
             return;
         };
@@ -758,6 +772,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_concurrent_executions_have_separate_workspaces() {
+        let _env_guard = crate::child::env_read_lock();
         let first = supervised(
             "open('marker.txt', 'w').write('first')\nimport os; print(os.getcwd()); print(open('marker.txt').read())",
         );
@@ -805,6 +820,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_descendant_is_killed_on_timeout() {
+        let _env_guard = crate::child::env_read_lock();
         let needle = format!("cortexenv-supervised-descendant-{}", uuid::Uuid::new_v4());
         let executable = python_executable();
         let python_path = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -840,6 +856,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn absolute_path_escape_is_blocked() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "try:\n    open('/etc/passwd').read()\n    print('escaped')\nexcept OSError:\n    print('blocked')",
         )
@@ -854,6 +871,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn symlink_escape_is_blocked() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "import os\nos.symlink('/etc/passwd', 'link')\ntry:\n    open('link').read()\n    print('escaped')\nexcept OSError:\n    print('blocked')",
         )
@@ -868,6 +886,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn host_secret_is_not_visible() {
+        let _env_guard = crate::child::env_read_lock();
         let secret = format!("cortexenv-host-secret-{}", uuid::Uuid::new_v4());
         let path = std::env::current_dir().unwrap().join(format!(
             "cortexenv-host-secret-{}.txt",
@@ -892,6 +911,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn docker_socket_is_not_visible() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "import os\nprint('docker_socket=' + str(os.path.exists('/var/run/docker.sock')))",
         )
@@ -910,6 +930,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn workspace_external_write_is_blocked() {
+        let _env_guard = crate::child::env_read_lock();
         // NOTE: this must NOT use std::env::temp_dir(): /tmp is a
         // private tmpfs inside the sandbox by design, so a write there
         // succeeds without ever touching the host /tmp. The probe uses a
@@ -937,6 +958,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_python_collects_requested_workspace_artifacts() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             eprintln!("skipping artifact test: cortexenv-supervisor not built");
             return;
@@ -1010,6 +1032,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn cgroup_gate_waits_for_parent_continue_before_exec() {
+        let _env_guard = crate::child::env_read_lock();
         let mut command = python_command(
             python_executable(),
             true,
@@ -1052,6 +1075,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn cgroup_setup_failure_prevents_python_from_starting() {
+        let _env_guard = crate::child::env_read_lock();
         let root =
             std::env::temp_dir().join(format!("cortexenv-cgroup-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
@@ -1071,6 +1095,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn captures_stdout() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&request("print('hello from python')"))
             .await
             .unwrap();
@@ -1082,6 +1107,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn captures_stderr_and_nonzero_exit() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&request(
             "import sys; print('failure', file=sys.stderr); sys.exit(7)",
         ))
@@ -1095,6 +1121,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn terminates_child_on_timeout() {
+        let _env_guard = crate::child::env_read_lock();
         let mut request = request("import time; time.sleep(30)");
         request.limits.timeout_ms = 100;
         let result = execute(&request).await.unwrap();
@@ -1105,6 +1132,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn kills_descendant_in_child_process_group_on_timeout() {
+        let _env_guard = crate::child::env_read_lock();
         let marker = std::env::temp_dir().join(format!(
             "cortexenv-descendant-{}.marker",
             uuid::Uuid::new_v4()
@@ -1141,6 +1169,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn kills_background_descendant_after_python_leader_exits() {
+        let _env_guard = crate::child::env_read_lock();
         let marker = std::env::temp_dir().join(format!(
             "cortexenv-background-descendant-{}.marker",
             uuid::Uuid::new_v4()
@@ -1176,6 +1205,7 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn truncates_each_output_stream() {
+        let _env_guard = crate::child::env_read_lock();
         let mut request =
             request("print('x' * 4096); import sys; print('y' * 4096, file=sys.stderr)");
         request.limits.output_bytes = 32;
@@ -1189,6 +1219,7 @@ mod tests {
     /// capture stays at the limit (backpressure, TODO 116).
     #[tokio::test]
     async fn drain_stream_stops_after_flood_margin() {
+        let _env_guard = crate::child::env_read_lock();
         use std::{
             pin::Pin,
             task::{Context, Poll},
@@ -1233,6 +1264,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_network_policies_it_cannot_enforce() {
+        let _env_guard = crate::child::env_read_lock();
         let mut request = request("print('should not run')");
         request.network = NetworkPolicy::Loopback;
         let error = execute(&request).await.unwrap_err();

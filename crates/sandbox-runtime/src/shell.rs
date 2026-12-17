@@ -366,6 +366,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_echo_variables_and_exit_code() {
+        let _env_guard = crate::child::env_read_lock();
         let result = crate::Runtime::default()
             .execute(request("echo hello\nX=42\necho $X\nexit 0\n"))
             .await
@@ -377,6 +378,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_pipelines_and_command_substitution() {
+        let _env_guard = crate::child::env_read_lock();
         let result = crate::Runtime::default()
             .execute(request("echo hello | tr a-z A-Z\necho $(echo nested)\n"))
             .await
@@ -387,6 +389,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_nonzero_exit_keeps_its_code_and_stderr() {
+        let _env_guard = crate::child::env_read_lock();
         let result = crate::Runtime::default()
             .execute(request("echo out\necho err >&2\nexit 3\n"))
             .await
@@ -399,6 +402,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_sleep_past_timeout_reports_timed_out_quickly() {
+        let _env_guard = crate::child::env_read_lock();
         let mut req = request("sleep 30\n");
         req.limits.timeout_ms = 500;
         let started = std::time::Instant::now();
@@ -418,6 +422,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_writes_workspace_artifacts_on_clean_exit() {
+        let _env_guard = crate::child::env_read_lock();
         use sandbox_common::contract::ArtifactRequest;
         let dir =
             std::env::temp_dir().join(format!("cortexenv-shell-artifact-{}", uuid::Uuid::new_v4()));
@@ -438,6 +443,7 @@ mod tests {
 
     #[tokio::test]
     async fn shell_executable_override_is_honoured() {
+        let _env_guard = crate::child::env_write_lock();
         let saved = std::env::var_os("CORTEXENV_SHELL");
         // The override must name a shell that exists on this
         // platform: `/bin/sh` on POSIX, the resolved Git Bash on
@@ -627,6 +633,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn shell_supervised_echo_pipeline_and_substitution() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised("echo hello | tr a-z A-Z\necho $(echo nested)\n").await
         else {
             return;
@@ -644,6 +651,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn shell_supervised_tcp_connect_is_denied() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) =
             supervised("exec 3<>/dev/tcp/127.0.0.1/9 && echo connected || echo blocked\n").await
         else {
@@ -661,6 +669,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn shell_executes_in_restricted_mode_behind_supervisor() {
+        let _env_guard = crate::child::env_write_lock();
         let Some(supervisor) = crate::child::resolve_supervisor_binary() else {
             if require_supervisor() {
                 panic!(

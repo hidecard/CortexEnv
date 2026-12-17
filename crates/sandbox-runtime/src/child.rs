@@ -660,6 +660,156 @@ pub(crate) fn resolve_supervisor_binary() -> Option<PathBuf> {
     None
 }
 
+/// Resolve a host interpreter/compiler executable (Phase 25: R,
+/// Julia, and the C/C++/Go/Rust build profiles).
+///
+/// `override_var` (e.g. `CORTEXENV_RSCRIPT`) wins when set and
+/// non-empty; otherwise `default_name` is searched on the parent
+/// `PATH`. A value carrying a path separator is taken as a literal
+/// path. Returns `None` when nothing usable exists, so the adapter
+/// can report a clear "not found, install X or set Y" error instead
+/// of a bare spawn failure. The returned path is absolute whenever
+/// the search directory was, which the supervisor path requires.
+pub(crate) fn resolve_executable(override_var: &str, default_name: &str) -> Option<PathBuf> {
+    let name = match std::env::var_os(override_var) {
+        Some(value) if !value.is_empty() => value,
+        _ => OsString::from(default_name),
+    };
+    let path = Path::new(&name);
+    if path.components().count() > 1 {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let search_path = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&search_path).collect();
+    find_on_path(&name, &dirs)
+}
+
+/// Search `dirs` for a file named `name` (plus `name.exe` on
+/// Windows). Pure over its arguments, so resolution is
+/// unit-testable without touching the process environment (env
+/// mutation in parallel tests poisoned the Shell suite in
+/// Phase 22; do not reintroduce it).
+pub(crate) fn find_on_path(name: &std::ffi::OsStr, dirs: &[PathBuf]) -> Option<PathBuf> {
+    for dir in dirs {
+        let mut exe = name.to_os_string();
+        exe.push(".exe");
+        for candidate in [dir.join(name), dir.join(exe)] {
+            if candidate.is_file() {
+                // Do NOT canonicalize: multi-call binaries dispatch
+                // on argv[0]'s file name, and canonicalizing
+                // `~/.cargo/bin/rustc` resolves the symlink to
+                // `rustup`, which then rejects compiler flags
+                // (reproduced Phase 25). Absolutize lexically
+                // instead, preserving the final component.
+                if candidate.is_absolute() {
+                    return Some(candidate);
+                }
+                if let Ok(cwd) = std::env::current_dir() {
+                    return Some(cwd.join(candidate));
+                }
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Build the child command for the Phase 25 adapters (R, Julia,
+/// build profiles): behind the native supervisor with the named
+/// seccomp profile when one is supplied (Linux), behind the legacy
+/// cgroup stop-gate when admission requires it, or directly
+/// otherwise. The caller sets cwd, stdio, and environment on the
+/// returned command. `program` must be an absolute path for the
+/// supervisor path (it becomes `--runtime` inside the rootfs).
+pub(crate) fn build_child_command(
+    program: OsString,
+    args: &[OsString],
+    seccomp_profile: &str,
+    paths: &ChildPaths,
+    supervisor: Option<&Path>,
+    limits: &ResourceLimits,
+) -> Command {
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    if let Some(supervisor) = supervisor {
+        let mut command = Command::new(supervisor);
+        command
+            .arg("--workspace")
+            .arg(&paths.workspace_path)
+            .arg("--runtime-root")
+            .arg("/usr")
+            .arg("--runtime")
+            .arg(&program)
+            .arg("--seccomp-profile")
+            .arg(seccomp_profile)
+            .arg("--memory-bytes")
+            .arg(limits.memory_bytes.to_string())
+            .arg("--timeout-ms")
+            .arg(limits.timeout_ms.to_string())
+            .arg("--processes")
+            .arg(limits.process_count.to_string())
+            .arg("--fds")
+            .arg(limits.file_descriptors.to_string());
+        if paths.require_pivot {
+            command.arg("--require-pivot");
+        }
+        if let Some(procs) = &paths.cgroup_procs {
+            command.arg("--cgroup-procs").arg(procs);
+        }
+        command.arg("--");
+        command.args(args);
+        return command;
+    }
+    #[cfg(not(all(target_os = "linux", not(target_env = "uclibc"))))]
+    let _ = (seccomp_profile, supervisor, limits);
+    #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
+    if paths.requires_attach {
+        let mut shell = Command::new("/bin/sh");
+        shell.args(["-c", "kill -STOP $$; exec \"$@\"", "cortexenv-child"]);
+        shell.arg(&program);
+        shell.args(args);
+        return shell;
+    }
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
+/// Test-only lock serializing environment writers against readers.
+///
+/// Several dispatch tests mutate process-global env
+/// (`CORTEXENV_SECURITY_MODE`, `CORTEXENV_ENABLE_LINUX_SANDBOX`,
+/// `CORTEXENV_SHELL`) while every other dispatch test reads the
+/// same variables through `Runtime::execute`; under cargo's
+/// default test parallelism a reader could observe the flipped
+/// environment and take the supervised path unexpectedly
+/// (reproduced Phase 25: a Shell stderr assertion gained the
+/// supervisor's procfs warning). Readers take the read guard,
+/// writers the write guard; readers still run in parallel.
+#[cfg(test)]
+fn env_lock() -> &'static std::sync::RwLock<()> {
+    static LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+    &LOCK
+}
+
+#[cfg(test)]
+pub(crate) fn env_read_lock() -> std::sync::RwLockReadGuard<'static, ()> {
+    // Poison only means an earlier test panicked while holding the
+    // lock; that must not cascade into every later test.
+    match env_lock().read() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Write side of [`env_read_lock`], for tests that mutate env.
+#[cfg(test)]
+pub(crate) fn env_write_lock() -> std::sync::RwLockWriteGuard<'static, ()> {
+    match env_lock().write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
 pub(crate) fn configured_linux_sandbox() -> Result<bool, SandboxError> {
     let value = match std::env::var("CORTEXENV_ENABLE_LINUX_SANDBOX") {
         Ok(value) => Some(value),
@@ -688,6 +838,28 @@ mod tests {
         assert_eq!(collapse_crlf("a\rb\n"), "a\rb\n");
         assert_eq!(collapse_crlf("no newlines"), "no newlines");
         assert_eq!(collapse_crlf(""), "");
+    }
+
+    #[test]
+    fn find_on_path_finds_named_binary_and_misses_cleanly() {
+        let dir =
+            std::env::temp_dir().join(format!("cortexenv-find-on-path-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("cortexenv-fake-tool");
+        std::fs::write(&tool, b"#!/bin/sh\n").unwrap();
+        let found = find_on_path(
+            std::ffi::OsStr::new("cortexenv-fake-tool"),
+            std::slice::from_ref(&dir),
+        )
+        .expect("tool in search dir must resolve");
+        assert_eq!(found.canonicalize().unwrap(), tool.canonicalize().unwrap());
+        assert!(find_on_path(
+            std::ffi::OsStr::new("cortexenv-no-such-tool"),
+            std::slice::from_ref(&dir),
+        )
+        .is_none());
+        assert!(find_on_path(std::ffi::OsStr::new("cortexenv-fake-tool"), &[]).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Phase 21 (CI run 71): the non-Linux guard dropped the

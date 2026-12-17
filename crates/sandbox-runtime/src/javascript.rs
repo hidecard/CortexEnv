@@ -469,6 +469,7 @@ mod tests {
 
     #[tokio::test]
     async fn executes_typescript_after_transpiling() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&ts_request(
             "interface Point { x: number; y: number }\n\
              const p: Point = { x: 40, y: 2 };\n\
@@ -484,6 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn typescript_syntax_error_is_exit_one() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&ts_request("const x: = 3;")).await.unwrap();
         assert_eq!(result.exit_code, Some(1), "{result:?}");
         assert!(result.stderr.contains("TypeScript"), "{}", result.stderr);
@@ -500,6 +502,7 @@ mod tests {
 
     #[tokio::test]
     async fn executes_javascript_and_captures_bounded_console_output() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&request(
             "try { Deno.core.print('uncapped'); } catch (_) {} console.log('hello', 'world');",
             1_000,
@@ -530,6 +533,7 @@ mod tests {
     /// pins that fix.
     #[tokio::test]
     async fn concurrent_javascript_busy_loops() {
+        let _env_guard = crate::child::env_read_lock();
         for _ in 0..3 {
             let code = "const until = Date.now() + 1000; while (Date.now() < until) {}";
             let req_a = request(code, 5_000);
@@ -542,6 +546,7 @@ mod tests {
 
     #[tokio::test]
     async fn javascript_exception_is_reported_as_failure() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&request(
             "console.log('before'); throw new Error('broken');",
             1_000,
@@ -557,6 +562,7 @@ mod tests {
 
     #[tokio::test]
     async fn infinite_loop_is_terminated_at_deadline() {
+        let _env_guard = crate::child::env_read_lock();
         let result = execute(&request("for (;;) {}", 25)).await.unwrap();
 
         assert!(result.timed_out);
@@ -567,6 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn rejects_network_policies_it_cannot_enforce() {
+        let _env_guard = crate::child::env_read_lock();
         let mut request = request("console.log('should not run');", 1_000);
         request.network = NetworkPolicy::Loopback;
         let error = execute(&request).await.unwrap_err();
@@ -655,6 +662,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_javascript_executes_and_captures_output() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) =
             supervised("console.log('hello', 'world');", ResourceLimits::default()).await
         else {
@@ -669,6 +677,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_javascript_exception_is_exit_one() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(
             "console.log('before'); throw new Error('broken');",
             ResourceLimits::default(),
@@ -687,6 +696,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_javascript_infinite_loop_times_out() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.timeout_ms = 25;
         let Some(result) = supervised("for (;;) {}", limits).await else {
@@ -730,6 +740,7 @@ mod tests {
     /// process abort fails the test.
     #[tokio::test]
     async fn fuzz_random_source_is_rejected_or_timed_out() {
+        let _env_guard = crate::child::env_read_lock();
         let mut state = 0x5EED_F00D_DEAD_BEEF_u64;
         for _ in 0..16 {
             let len = (next_random(&mut state) % 201) as usize;
