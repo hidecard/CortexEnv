@@ -5361,7 +5361,19 @@ mod tests {
                 .to_vec(),
         )
         .unwrap();
-        for runtime in ["wasm", "javascript", "python", "shell", "typescript"] {
+        for runtime in [
+            "wasm",
+            "javascript",
+            "python",
+            "shell",
+            "typescript",
+            "r",
+            "julia",
+            "c",
+            "cpp",
+            "go",
+            "rust",
+        ] {
             assert!(
                 text.contains(runtime),
                 "unknown-runtime error must name supported runtimes: {text}"
