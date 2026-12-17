@@ -142,8 +142,9 @@ Ranges are validated client-side before sending:
 - `timeout_ms` 1–300000, `cpu_quota_millis` 100–64000,
   `memory_bytes` 65536–8 GiB, `process_count` 1–4096,
   `file_descriptors` 1–4096, `output_bytes` 1–16 MiB.
-- Code must be non-empty and ≤ 16 MiB; `runtime` is `wasm` /
-  `javascript` / `python`; `runtime_version`, `entrypoint` and
+- Code must be non-empty and ≤ 16 MiB; `runtime` is one of `wasm`,
+  `javascript`, `python`, `shell`, `typescript`, `r`, `julia`,
+  `c`, `cpp`, `go`, `rust`; `runtime_version`, `entrypoint` and
   `workspace` must stay `null` and `target` stays `"local"` — the
   server rejects non-null / `remote` values with 400.
 - `network` defaults to `"deny"`. `"loopback"` is a valid wire value;
