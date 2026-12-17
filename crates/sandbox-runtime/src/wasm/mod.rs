@@ -385,6 +385,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_wasm_executes_trivial_module() {
+        let _env_guard = crate::child::env_read_lock();
         let Some(result) = supervised(EMPTY_START, ResourceLimits::default()).await else {
             return;
         };
@@ -396,6 +397,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_wasm_trap_is_a_runtime_error() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.memory_bytes = 65_536;
         let Some(result) = supervised(GROW_BEYOND_LIMIT, limits).await else {
@@ -410,6 +412,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(target_env = "uclibc")))]
     #[tokio::test]
     async fn supervised_wasm_infinite_loop_times_out() {
+        let _env_guard = crate::child::env_read_lock();
         let mut limits = ResourceLimits::default();
         limits.timeout_ms = 25;
         let Some(result) = supervised(INFINITE_LOOP, limits).await else {
