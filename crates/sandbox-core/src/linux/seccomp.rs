@@ -9,9 +9,11 @@
 //! wired into the native child supervisor, the WASM profile is wired
 //! into the same supervisor for the `cortexenv-wasm-helper` binary, the
 //! JavaScript profile is wired into the same supervisor for the
-//! `cortexenv-js-helper` binary, and the Shell profile is wired into
-//! the same supervisor for the `bash` child; all four profiles are
-//! installed by a launch path.
+//! `cortexenv-js-helper` binary, the Shell profile is wired into
+//! the same supervisor for the `bash` child, and the R, Julia, and
+//! Build profiles are wired into the same supervisor for the
+//! `Rscript`/`julia` children and the compile-and-run `bash` child
+//! (Phase 25); all seven profiles are installed by a launch path.
 //! Network syscalls (`socket`, `connect`, `bind`, `listen`, `accept`,
 //! `sendto`, `recvfrom`, …) are denied in every profile, so
 //! `NetworkPolicy::Deny` is enforced by the kernel, not just by convention.
@@ -45,6 +47,21 @@ pub enum SeccompProfile {
     /// selects it by name and future tightening can diverge it from
     /// Python without touching the Python profile.
     Shell,
+    /// Allowlist for the R child supervisor (`Rscript`, Phase 25):
+    /// base list plus process-spawning, like Python — R guest code
+    /// can call `system()`. Separate profile so it can diverge.
+    R,
+    /// Allowlist for the Julia child supervisor (`julia`, Phase 25):
+    /// base list plus process-spawning, like Python — Julia guest
+    /// code can run external commands and its JIT needs the base
+    /// list's `mmap`/`mprotect`. Separate profile so it can diverge.
+    Julia,
+    /// Allowlist for the compile-and-run build child (`bash` driving
+    /// gcc/g++/go/rustc, Phase 25): base list plus process-spawning,
+    /// because the compiler driver forks + execs its sub-tools
+    /// (cc1/as/ld, compile/link actions) and then execs the built
+    /// program. Separate profile so it can diverge.
+    Build,
 }
 
 /// Compile and install the selected profile on the calling thread.
@@ -258,6 +275,9 @@ fn profile_allowlist(profile: SeccompProfile) -> Vec<i64> {
         SeccompProfile::JavaScript => javascript_allowlist(),
         SeccompProfile::Python => python_allowlist(),
         SeccompProfile::Shell => shell_allowlist(),
+        SeccompProfile::R => r_allowlist(),
+        SeccompProfile::Julia => julia_allowlist(),
+        SeccompProfile::Build => build_allowlist(),
     }
 }
 
@@ -301,6 +321,29 @@ fn shell_allowlist() -> Vec<i64> {
     python_allowlist()
 }
 
+/// The R profile is the base allowlist plus process-spawning: `Rscript`
+/// guest code can call `system()`/`pipe()`, which fork + execve.
+fn r_allowlist() -> Vec<i64> {
+    python_allowlist()
+}
+
+/// The Julia profile is the base allowlist plus process-spawning:
+/// Julia guest code can run external commands (backtick `run`), and
+/// the JIT compiler needs the base list's `mmap`/`mprotect`/`clone`
+/// (background GC/compilation threads). Network syscalls stay denied.
+fn julia_allowlist() -> Vec<i64> {
+    python_allowlist()
+}
+
+/// The Build profile is the base allowlist plus process-spawning: the
+/// compile-and-run child is `bash` driving a compiler (gcc/g++/go/
+/// rustc), whose driver forks + execs sub-tools and finally execs the
+/// built program. Job-control syscalls (`setsid`, `setpgid`) stay
+/// denied so neither compiler nor guest can escape the process group.
+fn build_allowlist() -> Vec<i64> {
+    python_allowlist()
+}
+
 fn compile_allowlist(allowed_syscalls: &[i64]) -> Result<BpfProgram, SandboxError> {
     let rules = allowed_syscalls
         .iter()
@@ -339,6 +382,9 @@ mod tests {
         assert!(compile_seccomp_profile(SeccompProfile::JavaScript).is_ok());
         assert!(compile_seccomp_profile(SeccompProfile::Python).is_ok());
         assert!(compile_seccomp_profile(SeccompProfile::Shell).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::R).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::Julia).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::Build).is_ok());
     }
 
     #[test]
