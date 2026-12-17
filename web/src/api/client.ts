@@ -31,7 +31,7 @@ export interface Auth {
 
 export interface ExecuteOptions {
   code: string;
-  runtime?: "python" | "javascript" | "wasm" | "shell";
+  runtime?: "python" | "javascript" | "wasm" | "shell" | "typescript";
   mode?: "analyze" | "script";
   limits?: Partial<ResourceLimits>;
   idempotencyKey?: string;

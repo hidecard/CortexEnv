@@ -98,7 +98,7 @@ const fn single_process_limits() -> ResourceLimits {
     }
 }
 
-const RUNTIME_PROFILES: [RuntimeProfile; 4] = [
+const RUNTIME_PROFILES: [RuntimeProfile; 5] = [
     RuntimeProfile {
         language: Language::Wasm,
         runtime: "wasmtime",
@@ -164,6 +164,27 @@ const RUNTIME_PROFILES: [RuntimeProfile; 4] = [
         network: "deny",
         hostile_code_boundary: false,
     },
+    RuntimeProfile {
+        language: Language::TypeScript,
+        runtime: "deno_core + deno_ast",
+        pinned_version: "deno_ast 0.54.0",
+        input: RuntimeInput::SourceText,
+        // TypeScript is transpiled (type-stripping only, NO type
+        // checking — like `deno run` without `--check`) by `deno_ast`
+        // and executed by the exact same path as JavaScript: the
+        // out-of-process `cortexenv-js-helper` behind the supervisor
+        // when the Linux sandbox is enabled (transpilation happens
+        // inside the helper, behind the JavaScript seccomp allowlist),
+        // in-process `deno_core` in trusted mode only. Same limits and
+        // caveats as the JavaScript profile.
+        child_process: true,
+        timeout: true,
+        memory_limit: false,
+        filesystem_policy: "no filesystem: no host paths visible, no file ops exposed",
+        default_limits: single_process_limits(),
+        network: "deny",
+        hostile_code_boundary: false,
+    },
 ];
 
 /// Return the capabilities of all currently registered runtime adapters.
@@ -210,7 +231,7 @@ impl Runtime {
         runtime_profile(language).map(|profile| profile.default_limits.clone())
     }
 
-    /// Execute a request. WASM `code` is a hex-encoded module; JavaScript, Python, and Shell `code` is source text.
+    /// Execute a request. WASM `code` is a hex-encoded module; JavaScript, TypeScript, Python, and Shell `code` is source text.
     pub async fn execute(
         &self,
         request: ExecutionRequest,
@@ -239,6 +260,7 @@ impl Runtime {
             Language::Shell => child::linux_supervisor_enabled(),
             Language::Wasm => wasm::supervised_available(),
             Language::JavaScript => javascript::supervised_available(),
+            Language::TypeScript => javascript::supervised_available(),
         };
         SecurityMode::configured()?
             .ensure_execution_allowed(request.language, supervisor_available)?;
@@ -246,6 +268,7 @@ impl Runtime {
         match request.language {
             Language::Wasm => self.execute_wasm(request).await,
             Language::JavaScript => self.execute_javascript(request).await,
+            Language::TypeScript => self.execute_javascript(request).await,
             Language::Python => python::execute_with_artifact_dir(&request, artifact_dir).await,
             Language::Shell => shell::execute_with_artifact_dir(&request, artifact_dir).await,
         }
@@ -320,7 +343,7 @@ mod tests {
 
     #[test]
     fn discovers_all_registered_runtime_profiles() {
-        assert_eq!(runtime_profiles().len(), 4);
+        assert_eq!(runtime_profiles().len(), 5);
         assert_eq!(
             Runtime::profile(Language::Wasm).unwrap().runtime,
             "wasmtime"
@@ -338,6 +361,10 @@ mod tests {
         assert!(shell.child_process);
         assert!(shell.memory_limit);
         assert!(!shell.hostile_code_boundary);
+        let typescript = Runtime::profile(Language::TypeScript).unwrap();
+        assert_eq!(typescript.runtime, "deno_core + deno_ast");
+        assert!(typescript.child_process);
+        assert!(!typescript.hostile_code_boundary);
     }
 
     #[test]
@@ -434,6 +461,12 @@ mod tests {
                 .pinned_version
                 .starts_with("bash"),
             "Shell pins the interpreter selector, not a crate version"
+        );
+        assert_eq!(
+            Runtime::profile(Language::TypeScript)
+                .unwrap()
+                .pinned_version,
+            format!("deno_ast {}", locked("deno_ast"))
         );
     }
 

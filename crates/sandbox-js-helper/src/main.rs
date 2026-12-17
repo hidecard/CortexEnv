@@ -22,6 +22,12 @@
 //! ```json
 //! {"code": "<javascript source>", "timeout_ms": 5000, "output_bytes": 65536}
 //! ```
+//! With `"typescript": true` the code is TypeScript: the helper
+//! transpiles it to JavaScript with `deno_ast` (type-stripping only,
+//! no type checking) after installing the seccomp allowlist, so
+//! untrusted TypeScript is parsed inside the sandbox, never in the
+//! API process. A TypeScript syntax error is a guest failure
+//! (`exit_code: 1`, message in `stderr`), like a JS exception.
 //!
 //! Result (stdout, exactly one JSON object, one line):
 //! ```json
@@ -73,12 +79,16 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 /// Request the caller writes to the helper's stdin.
 #[derive(Debug, Deserialize)]
 struct HelperRequest {
-    /// JavaScript source text.
+    /// JavaScript (or, with `typescript`, TypeScript) source text.
     code: String,
     /// Wall-clock deadline in milliseconds.
     timeout_ms: u64,
     /// Per-stream console-output cap in bytes.
     output_bytes: usize,
+    /// Transpile `code` from TypeScript before running it. Defaults
+    /// to false so older callers keep working.
+    #[serde(default)]
+    typescript: bool,
 }
 
 /// Result the helper writes to stdout.
@@ -193,10 +203,62 @@ fn ensure_js_initialized() {
     });
 }
 
+/// Transpile TypeScript source to JavaScript (type-stripping only, no
+/// type checking). Identical copy of
+/// `sandbox-runtime::javascript::transpile_typescript`: this binary
+/// deliberately does not depend on that crate.
+fn transpile_typescript(source: &str) -> Result<String, String> {
+    let parsed = deno_ast::parse_module(deno_ast::ParseParams {
+        specifier: deno_ast::ModuleSpecifier::parse("file:///sandbox.ts")
+            .expect("static specifier parses"),
+        text: source.into(),
+        media_type: deno_ast::MediaType::TypeScript,
+        capture_tokens: false,
+        scope_analysis: false,
+        maybe_syntax: None,
+    })
+    .map_err(|error| format!("TypeScript parse error: {error}"))?;
+    let transpiled = parsed
+        .transpile(
+            &deno_ast::TranspileOptions::default(),
+            &deno_ast::TranspileModuleOptions::default(),
+            &deno_ast::EmitOptions {
+                source_map: deno_ast::SourceMapOption::None,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| format!("TypeScript transpile error: {error}"))?;
+    Ok(transpiled.into_source().text)
+}
+
 /// Run one script synchronously and report the outcome.
 fn execute(request: &HelperRequest) -> HelperResult {
     ensure_js_initialized();
     let started = Instant::now();
+    // TypeScript is transpiled here, inside the sandbox (the seccomp
+    // allowlist is already installed by `main`), never in the API
+    // process. A syntax error is a guest failure, like a JS exception.
+    let code;
+    let code = if request.typescript {
+        match transpile_typescript(&request.code) {
+            Ok(javascript) => {
+                code = javascript;
+                &code
+            }
+            Err(message) => {
+                return HelperResult {
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("{message}\n"),
+                    timed_out: false,
+                    duration_ms: started.elapsed().as_millis(),
+                    error: None,
+                };
+            }
+        }
+    } else {
+        &request.code
+    };
     let timed_out = Arc::new(AtomicBool::new(false));
 
     let mut extension = sandbox_javascript::init_ops_and_esm();
@@ -263,7 +325,7 @@ fn execute(request: &HelperRequest) -> HelperResult {
     if timed_out.load(Ordering::Acquire) {
         return finish(&mut runtime, None, None, started, &timed_out);
     }
-    match runtime.execute_script("<sandbox-script>", request.code.clone()) {
+    match runtime.execute_script("<sandbox-script>", code.clone()) {
         Ok(_) => finish(&mut runtime, Some(0), None, started, &timed_out),
         Err(error) => {
             if timed_out.load(Ordering::Acquire) {
@@ -355,6 +417,14 @@ mod tests {
             code: code.into(),
             timeout_ms,
             output_bytes,
+            typescript: false,
+        }
+    }
+
+    fn ts_request(code: &str) -> HelperRequest {
+        HelperRequest {
+            typescript: true,
+            ..request(code, 5_000, 1_024)
         }
     }
 
@@ -414,6 +484,38 @@ mod tests {
             assert_eq!(result.exit_code, Some(0));
             assert_eq!(result.stdout, "x\n");
         }
+    }
+
+    #[test]
+    fn typescript_is_transpiled_and_runs() {
+        let result = execute(&ts_request(
+            "interface Point { x: number; y: number }\n\
+             const p: Point = { x: 40, y: 2 };\n\
+             const add = (a: number, b: number): number => a + b;\n\
+             enum Bump { One = 1 }\n\
+             console.log(add(p.x, p.y) + Bump.One - 1);",
+        ));
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(result.stdout, "42\n");
+    }
+
+    #[test]
+    fn typescript_syntax_error_is_exit_one() {
+        let result = execute(&ts_request("const x: = 3;"));
+        assert_eq!(result.exit_code, Some(1), "{result:?}");
+        assert!(result.stderr.contains("TypeScript"), "{}", result.stderr);
+        assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn typescript_type_errors_are_not_checked() {
+        // Transpilation strips types without checking them (like
+        // `deno run` without `--check`): a wrong annotation still runs.
+        let result = execute(&ts_request(
+            "const n: number = 'not a number' as unknown as number; console.log(typeof n);",
+        ));
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(result.stdout, "string\n");
     }
 
     #[test]

@@ -119,8 +119,12 @@ The CI `docker` job builds the image and scans it with Trivy
 (`aquasecurity/trivy-action`, `image-ref: cortexenv:ci`): the build
 fails on any known-fixed CRITICAL vulnerability (`ignore-unfixed:
 true`, so advisories without a patch are reported but do not fail).
-That is the image-scan gate (release-gate item 19); its first evidence
-comes from the first CI run after the step lands.
+That is the image-scan gate (release-gate item 19). First evidence:
+CI run 75 (commit ccc7dfae, 2026-12-11) is the first fully-green run: Ubuntu + Windows tests pass, Docker build + smoke test pass, and the Trivy image scan PASSes with 0 CRITICAL findings (target `cortexenv:ci`, debian 12.15). Before that the scan had never run — the Docker job was
+skipped while the Windows/Ubuntu test jobs failed (runs 70–72, 74),
+and run 73 died in job setup because the pinned
+`aquasecurity/trivy-action@0.24.0` tag does not exist (fixed in
+commit `732c330e`, pinned by full commit SHA to v0.36.0).
 
 Locally (a host with Docker; the dev VM has none):
 

@@ -36,10 +36,10 @@ impl SecurityMode {
     /// Reject in-process execution when the required supervisor is not active.
     ///
     /// `trusted` runs the current adapters as-is. `restricted` allows only
-    /// Python, WASM, JavaScript, and Shell behind the native child
-    /// supervisor (WASM via the `cortexenv-wasm-helper` binary,
-    /// JavaScript via the `cortexenv-js-helper` binary, Shell via the
-    /// `bash` child behind the Shell seccomp allowlist).
+    /// Python, WASM, JavaScript, Shell, and TypeScript behind the native
+    /// child supervisor (WASM via the `cortexenv-wasm-helper` binary,
+    /// JavaScript/TypeScript via the `cortexenv-js-helper` binary, Shell
+    /// via the `bash` child behind the Shell seccomp allowlist).
     /// `hostile-code` always fails closed: the complete isolation
     /// boundary (adversarial evidence, independent review) is not
     /// finished yet.
@@ -65,8 +65,9 @@ impl SecurityMode {
     /// `supervisor_available` must report whether the native child
     /// supervisor path for this language can actually be launched:
     /// Python/Shell behind `cortexenv-supervisor`, WASM behind the
-    /// supervisor plus the `cortexenv-wasm-helper` binary, JavaScript
-    /// behind the supervisor plus the `cortexenv-js-helper` binary. In
+    /// supervisor plus the `cortexenv-wasm-helper` binary,
+    /// JavaScript/TypeScript behind the supervisor plus the
+    /// `cortexenv-js-helper` binary. In
     /// `restricted` mode a missing supervisor fails closed rather than
     /// running the runtime unsupervised.
     pub fn ensure_execution_allowed(
@@ -78,7 +79,11 @@ impl SecurityMode {
         match self {
             Self::Trusted => Ok(()),
             Self::Restricted => match language {
-                Language::Python | Language::Wasm | Language::JavaScript | Language::Shell
+                Language::Python
+                | Language::Wasm
+                | Language::JavaScript
+                | Language::Shell
+                | Language::TypeScript
                     if supervisor_available =>
                 {
                     Ok(())
@@ -165,6 +170,14 @@ mod tests {
             .is_ok());
         assert!(SecurityMode::Restricted
             .ensure_execution_allowed(Language::Shell, false)
+            .is_err());
+        // TypeScript shares the JS helper path: allowed in restricted
+        // mode only behind the supervisor + JS helper.
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::TypeScript, true)
+            .is_ok());
+        assert!(SecurityMode::Restricted
+            .ensure_execution_allowed(Language::TypeScript, false)
             .is_err());
         assert!(SecurityMode::HostileCode
             .ensure_execution_allowed(Language::Python, true)

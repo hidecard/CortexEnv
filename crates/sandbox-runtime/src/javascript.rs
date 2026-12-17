@@ -1,4 +1,13 @@
-//! JavaScript execution with a deliberately minimal `deno_core` runtime.
+//! JavaScript (and TypeScript, transpiled) execution with a
+//! deliberately minimal `deno_core` runtime.
+//!
+//! TypeScript requests are transpiled to JavaScript with `deno_ast`
+//! (type-stripping only — no type checking, like `deno run` without
+//! `--check`) and then run through the exact same isolate/helper path
+//! as JavaScript. In the supervised path the transpilation happens
+//! inside `cortexenv-js-helper`, behind the JavaScript seccomp
+//! allowlist, so untrusted TypeScript is never parsed in the API
+//! process; only the trusted in-process path transpiles here.
 //!
 //! This runtime installs only a small console-capture op and disables the
 //! built-in direct-print op; it does not install Deno filesystem, network, or
@@ -97,7 +106,35 @@ fn op_capture_output(
 
 deno_core::extension!(sandbox_javascript, ops = [op_capture_output]);
 
-/// Execute JavaScript source in a `deno_core` V8 isolate.
+/// Transpile TypeScript source to JavaScript (type-stripping only, no
+/// type checking). The helper binary carries an identical copy: it
+/// deliberately does not depend on this crate.
+pub(crate) fn transpile_typescript(source: &str) -> Result<String, String> {
+    let parsed = deno_ast::parse_module(deno_ast::ParseParams {
+        specifier: deno_ast::ModuleSpecifier::parse("file:///sandbox.ts")
+            .expect("static specifier parses"),
+        text: source.into(),
+        media_type: deno_ast::MediaType::TypeScript,
+        capture_tokens: false,
+        scope_analysis: false,
+        maybe_syntax: None,
+    })
+    .map_err(|error| format!("TypeScript parse error: {error}"))?;
+    let transpiled = parsed
+        .transpile(
+            &deno_ast::TranspileOptions::default(),
+            &deno_ast::TranspileModuleOptions::default(),
+            &deno_ast::EmitOptions {
+                source_map: deno_ast::SourceMapOption::None,
+                ..Default::default()
+            },
+        )
+        .map_err(|error| format!("TypeScript transpile error: {error}"))?;
+    Ok(transpiled.into_source().text)
+}
+
+/// Execute JavaScript (or transpiled TypeScript) source in a
+/// `deno_core` V8 isolate.
 ///
 /// The caller is expected to validate the request before dispatch. This
 /// function validates it as well so it remains safe when used directly.
@@ -111,7 +148,26 @@ pub(crate) async fn execute(request: &ExecutionRequest) -> Result<ExecutionResul
     }
     let started = Instant::now();
     let timeout = request.limits.timeout();
-    let request = request.clone();
+    let mut request = request.clone();
+    if request.language == sandbox_common::Language::TypeScript {
+        match transpile_typescript(&request.code) {
+            Ok(javascript) => request.code = javascript,
+            // A TypeScript syntax error is a guest failure (exit 1),
+            // exactly like a JavaScript syntax error from the isolate.
+            Err(message) => {
+                return Ok(ExecutionResult {
+                    id: request.id,
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: format!("{message}\n"),
+                    timed_out: false,
+                    duration_ms: started.elapsed().as_millis(),
+                    completed_at: chrono::Utc::now(),
+                    artifacts: Vec::new(),
+                });
+            }
+        }
+    }
     let timed_out = Arc::new(AtomicBool::new(false));
     let timer_timed_out = Arc::clone(&timed_out);
     let (handle_tx, handle_rx) = oneshot::channel::<deno_core::v8::IsolateHandle>();
@@ -158,6 +214,9 @@ struct HelperRequest {
     code: String,
     timeout_ms: u64,
     output_bytes: usize,
+    /// Transpile `code` from TypeScript inside the helper (behind the
+    /// JavaScript seccomp allowlist) before running it.
+    typescript: bool,
 }
 
 /// Supervisor + helper paths for the out-of-process JavaScript path,
@@ -224,6 +283,7 @@ pub(crate) async fn execute_javascript_supervised(
         code: request.code.clone(),
         timeout_ms: limits.timeout_ms,
         output_bytes: limits.output_bytes,
+        typescript: request.language == sandbox_common::Language::TypeScript,
     };
     let helper_input = serde_json::to_string(&helper_request).map_err(|error| {
         SandboxError::Runtime(format!("could not encode JavaScript request: {error}"))
@@ -398,6 +458,44 @@ mod tests {
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
         }
+    }
+
+    fn ts_request(code: &str) -> ExecutionRequest {
+        ExecutionRequest {
+            language: Language::TypeScript,
+            ..request(code, 1_000)
+        }
+    }
+
+    #[tokio::test]
+    async fn executes_typescript_after_transpiling() {
+        let result = execute(&ts_request(
+            "interface Point { x: number; y: number }\n\
+             const p: Point = { x: 40, y: 2 };\n\
+             const add = (a: number, b: number): number => a + b;\n\
+             console.log(add(p.x, p.y));",
+        ))
+        .await
+        .unwrap();
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+        assert_eq!(result.stdout, "42\n");
+        assert!(result.stderr.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typescript_syntax_error_is_exit_one() {
+        let result = execute(&ts_request("const x: = 3;")).await.unwrap();
+        assert_eq!(result.exit_code, Some(1), "{result:?}");
+        assert!(result.stderr.contains("TypeScript"), "{}", result.stderr);
+        assert!(!result.timed_out);
+    }
+
+    #[test]
+    fn transpile_strips_types_without_source_map() {
+        let js = transpile_typescript("const n: number = 1; console.log(n);").unwrap();
+        assert!(!js.contains(": number"), "{js}");
+        assert!(!js.contains("sourceMappingURL"), "{js}");
+        assert!(transpile_typescript("const x: = 3;").is_err());
     }
 
     #[tokio::test]

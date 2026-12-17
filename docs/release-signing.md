@@ -7,7 +7,7 @@ otherwise. Signing needs an operator-held key, and no key exists yet.
 | Piece | Status |
 |---|---|
 | Pin | Done (Phase 15): `Cargo.lock` committed, dependency versions pinned. |
-| Scan | Done (Phase 15): RustSec advisory-DB audit script, SBOM (`docs/sbom.json`), audit report (`docs/dependency-audit.json`), Trivy step in CI. |
+| Scan | Done (Phase 15 + evidence Phase 24): RustSec advisory-DB audit script, SBOM (`docs/sbom.json`), audit report (`docs/dependency-audit.json`), Trivy step in CI — first scan evidence CI run 75 (commit ccc7dfae, 2026-12-11) is the first fully-green run: Ubuntu + Windows tests pass, Docker build + smoke test pass, and the Trivy image scan PASSes with 0 CRITICAL findings (target `cortexenv:ci`, debian 12.15). |
 | Checksums | Done (Phase 16): `scripts/release-checksums.sh` builds the six release binaries, stages them with the SBOM + audit report, and writes a SHA-256 manifest (`SHA256SUMS`) with a verify mode. |
 | Sign | **Wired, awaiting a key:** `scripts/release-sign.sh` signs `SHA256SUMS` with cosign (or GPG) when a key is configured and prints `signing skipped: no key configured` and exits 0 when it is not. No key is configured anywhere, so every run today takes the skip path. |
 

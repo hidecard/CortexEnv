@@ -28,6 +28,11 @@ pub enum Language {
     /// POSIX shell source executed by a child `bash` process
     /// (Phase 20, deferred backlog Shell/Bash).
     Shell,
+    /// TypeScript source transpiled to JavaScript (type-stripping
+    /// only, no type checking) and executed by the same `deno_core`
+    /// adapter/helper as JavaScript (Phase 24, deferred backlog
+    /// JavaScript/TypeScript).
+    TypeScript,
 }
 
 impl fmt::Display for Language {
@@ -37,6 +42,7 @@ impl fmt::Display for Language {
             Self::JavaScript => "javascript",
             Self::Python => "python",
             Self::Shell => "shell",
+            Self::TypeScript => "typescript",
         })
     }
 }
