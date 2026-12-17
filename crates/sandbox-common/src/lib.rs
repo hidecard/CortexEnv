@@ -33,6 +33,29 @@ pub enum Language {
     /// adapter/helper as JavaScript (Phase 24, deferred backlog
     /// JavaScript/TypeScript).
     TypeScript,
+    /// R source executed by a child `Rscript` process (Phase 25,
+    /// deferred backlog R/Julia). The interpreter must be installed
+    /// on the host; a missing interpreter is a clear runtime error,
+    /// never a silent fallback.
+    R,
+    /// Julia source executed by a child `julia` process (Phase 25,
+    /// deferred backlog R/Julia). Same host-interpreter requirement
+    /// as R.
+    Julia,
+    /// C source compiled with the host C compiler and run in the
+    /// same child (Phase 25, deferred backlog C/C++/Rust/Go build
+    /// profiles). Linux-only in this phase.
+    C,
+    /// C++ source compiled with the host C++ compiler and run in
+    /// the same child (Phase 25 build profiles). Linux-only.
+    Cpp,
+    /// Go source compiled with the host Go toolchain and run in
+    /// the same child (Phase 25 build profiles). Linux-only.
+    Go,
+    /// Rust source compiled with the host `rustc` (single file,
+    /// edition 2021, no Cargo project) and run in the same child
+    /// (Phase 25 build profiles). Linux-only.
+    Rust,
 }
 
 impl fmt::Display for Language {
@@ -43,6 +66,12 @@ impl fmt::Display for Language {
             Self::Python => "python",
             Self::Shell => "shell",
             Self::TypeScript => "typescript",
+            Self::R => "r",
+            Self::Julia => "julia",
+            Self::C => "c",
+            Self::Cpp => "cpp",
+            Self::Go => "go",
+            Self::Rust => "rust",
         })
     }
 }
