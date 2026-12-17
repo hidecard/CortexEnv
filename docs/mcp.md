@@ -59,7 +59,8 @@ Example client configuration (Claude Desktop `mcpServers`):
 | `cortexenv_deny_approval` | `POST /v1/approvals/:id/deny` |
 
 `execute`/`execute_async` accept `code`, `runtime` (`python` /
-`javascript` / `wasm`), `mode` (`analyze` / `script`), resource
+`javascript` / `wasm` / `shell` / `typescript` / `r` / `julia` /
+`c` / `cpp` / `go` / `rust`), `mode` (`analyze` / `script`), resource
 limits (`timeout_ms`, `cpu_quota_millis`, `memory_bytes`,
 `process_count`, `file_descriptors`, `output_bytes` — same defaults as
 the web client), and up to 16 `artifacts` (`{path, media_type}`,

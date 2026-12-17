@@ -11,6 +11,28 @@
 | `python` | `python3` | python3 (system interpreter; see `docs/python-environment.md`) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Supervised: ephemeral `/workspace` (64 MiB) + `/tmp` (16 MiB) tmpfs only, `/usr` read-only; trusted mode: host cwd, no host paths beyond it | `ResourceLimits::default()` (5 s timeout, 128 MiB memory, 32 processes, 64 fds, 1 MiB output per stream) | `deny` | No |
 | `shell` | `bash` (`CORTEXENV_SHELL` override; `--noprofile --norc -s`, source on stdin; on Windows resolved to Git Bash — `PATH` first, then the standard Git for Windows locations, never the WSL launcher in System32) | bash (system shell; NOT pinned in `Cargo.lock` — the profile string is the interpreter selector, like Python) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python: supervised ephemeral `/workspace` + `/tmp` tmpfs, `/usr` read-only; trusted mode host cwd | `ResourceLimits::default()` (same as Python) | `deny` | No |
 | `typescript` | `deno_ast` transpile (type-stripping only, NO type checking) + `deno_core` (out-of-process `cortexenv-js-helper` when the Linux supervisor is enabled — transpilation happens inside the helper behind the JavaScript seccomp allowlist; in-process in trusted mode) | deno_ast 0.54.0 (locked in `Cargo.lock`; a test pins the profile string to the lockfile) | UTF-8 source text | Yes | Yes, deadline/interrupt behavior | No hard RSS limit; same as JavaScript | No filesystem: no host paths visible, no file ops exposed | `ResourceLimits::default()` except `process_count: 1` | `deny` | No |
+| `r` | `Rscript` (`CORTEXENV_RSCRIPT` override; `--vanilla -`, source on stdin, no startup files; host install, NOT bundled — missing interpreter is a clear runtime error) | Rscript (system interpreter; selector, like Python) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python | 10 s timeout, 512 MiB memory, 32 processes, 64 fds, 1 MiB output | `deny` | No |
+| `julia` | `julia` (`CORTEXENV_JULIA` override; `--startup-file=no --history-file=no -`, source on stdin; depot inside the workspace, `JULIA_NUM_THREADS=1`; host install, NOT bundled) | julia (system interpreter; selector) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python | 30 s timeout, 2 GiB memory, 32 processes, 64 fds, 1 MiB output | `deny` | No |
+| `c` | `gcc` build profile (`CORTEXENV_CC` override; bash wrapper: source to `main.c`, `gcc -O2 -std=c11 -Wall -Wextra -o prog`, `exec ./prog`; Linux-only) | gcc (system compiler; selector) | UTF-8 source text | Yes | Yes, one deadline covers compile + run | Yes when optional cgroup v2 is configured | Same as Python | 30 s timeout, 1 GiB memory, 128 processes, 256 fds, 1 MiB output | `deny` | No |
+| `cpp` | `g++` build profile (`CORTEXENV_CXX` override; `main.cpp`, `-O2 -std=c++17 -Wall -Wextra`; Linux-only) | g++ (system compiler; selector) | UTF-8 source text | Yes | Yes, compile + run | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
+| `go` | `go` build profile (`CORTEXENV_GO` override; single-file `go build`, stdlib only, `GOPROXY=off`, `GOTOOLCHAIN=local`, workspace-local `GOCACHE`/`GOPATH`; Linux-only) | go (system toolchain; selector) | UTF-8 source text | Yes | Yes, compile + run | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
+| `rust` | `rustc` build profile (`CORTEXENV_RUSTC` override; single file, `--edition=2021 -O`, no Cargo/crates; Linux-only) | rustc (system compiler; selector) | UTF-8 source text | Yes | Yes, compile + run | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
+
+Phase 25 (R/Julia + C/C++/Go/Rust build profiles): R and Julia are
+host interpreters, not bundled — resolution is the override variable
+or a `PATH` search, and a missing interpreter/compiler is a clear
+runtime error naming the remedy, never a fallback to another
+language. In `restricted` mode the interpreter/compiler must live
+under `/usr` (the supervisor rootfs binds only `/usr` read-only):
+distro packages satisfy this; a home-directory rustup, a
+`/usr/local/go` install, or a user-local Julia does not and fails
+inside the rootfs. Build profiles compile and run in the same child
+under one deadline (a separate build environment is still deferred,
+TODO 385); a compile failure is the compiler's exit code with its
+diagnostics on stderr, and the built program's stdin is the source
+stream, so it reads EOF. Go's cold build cache may exceed the
+64 MiB supervised workspace tmpfs. Build profiles are Linux-only in
+this phase; other platforms get a clear runtime error.
 
 The per-runtime defaults are exposed as data: `Runtime::default_limits(language)`
 returns the profile's `default_limits`, and `RuntimeProfile` also carries
@@ -82,4 +104,4 @@ The profile fields intentionally expose limitations such as `hostile_code_bounda
 
 ## Security-mode interaction
 
-`CORTEXENV_SECURITY_MODE=trusted` permits the current adapters for trusted development. `restricted` and `production` start the service but gate execution per request: only Python and WASM behind the child supervisor may run. `hostile-code` fails during runtime startup because the profiles currently report no complete hostile-code boundary.
+`CORTEXENV_SECURITY_MODE=trusted` permits the current adapters for trusted development. `restricted` and `production` start the service but gate execution per request: only the registered adapters behind the child supervisor may run (Python, WASM, JavaScript, TypeScript, Shell, R, Julia, and the C/C++/Go/Rust build profiles), each with its named seccomp allowlist. `hostile-code` fails during runtime startup because the profiles currently report no complete hostile-code boundary.
