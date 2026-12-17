@@ -181,9 +181,10 @@ mod tests {
         }
     }
 
-    /// R runs for real when `Rscript` is installed; where it is not
-    /// (this VM, the CI runners) the adapter must say so clearly
-    /// instead of failing obscurely or pretending to run.
+    /// R runs for real when `Rscript` is installed (it is, on the
+    /// Windows CI runner); where it is not (this VM, the Ubuntu CI
+    /// runner) the adapter must say so clearly instead of failing
+    /// obscurely or pretending to run.
     #[tokio::test]
     async fn r_runs_or_reports_missing_interpreter() {
         let _env_guard = crate::child::env_read_lock();
@@ -193,7 +194,11 @@ mod tests {
         if interpreter_available(Language::R) {
             let result = result.expect("R execution must succeed when Rscript exists");
             assert_eq!(result.exit_code, Some(0), "{result:?}");
-            assert_eq!(result.stdout, "hello 42\n");
+            // Trimmed compare: R's cat() separator formatting varies
+            // by platform (Windows R emits "hello 42 \n" with a
+            // trailing space). The runtime stays byte-faithful to
+            // guest stdout; only the test is formatting-tolerant.
+            assert_eq!(result.stdout.trim(), "hello 42", "{result:?}");
             assert!(!result.timed_out);
         } else {
             match result {
@@ -217,7 +222,10 @@ mod tests {
         if interpreter_available(Language::Julia) {
             let result = result.expect("Julia execution must succeed when julia exists");
             assert_eq!(result.exit_code, Some(0), "{result:?}");
-            assert_eq!(result.stdout, "hello 42\n");
+            // Trimmed compare, same rationale as the R test above:
+            // interpreter whitespace formatting is not the behavior
+            // under test, and the runtime must not rewrite stdout.
+            assert_eq!(result.stdout.trim(), "hello 42", "{result:?}");
             assert!(!result.timed_out);
         } else {
             match result {
