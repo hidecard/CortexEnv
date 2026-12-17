@@ -36,10 +36,13 @@ impl SecurityMode {
     /// Reject in-process execution when the required supervisor is not active.
     ///
     /// `trusted` runs the current adapters as-is. `restricted` allows only
-    /// Python, WASM, JavaScript, Shell, and TypeScript behind the native
-    /// child supervisor (WASM via the `cortexenv-wasm-helper` binary,
+    /// Python, WASM, JavaScript, Shell, TypeScript, R, Julia, and the
+    /// C/C++/Go/Rust build profiles behind the native child supervisor
+    /// (WASM via the `cortexenv-wasm-helper` binary,
     /// JavaScript/TypeScript via the `cortexenv-js-helper` binary, Shell
-    /// via the `bash` child behind the Shell seccomp allowlist).
+    /// via the `bash` child behind the Shell seccomp allowlist, R/Julia
+    /// via their interpreter children, build profiles via the
+    /// compile-and-run `bash` child behind the Build allowlist).
     /// `hostile-code` always fails closed: the complete isolation
     /// boundary (adversarial evidence, independent review) is not
     /// finished yet.
@@ -64,10 +67,10 @@ impl SecurityMode {
     ///
     /// `supervisor_available` must report whether the native child
     /// supervisor path for this language can actually be launched:
-    /// Python/Shell behind `cortexenv-supervisor`, WASM behind the
-    /// supervisor plus the `cortexenv-wasm-helper` binary,
-    /// JavaScript/TypeScript behind the supervisor plus the
-    /// `cortexenv-js-helper` binary. In
+    /// Python/Shell/R/Julia and the C/C++/Go/Rust build profiles behind
+    /// `cortexenv-supervisor`, WASM behind the supervisor plus the
+    /// `cortexenv-wasm-helper` binary, JavaScript/TypeScript behind the
+    /// supervisor plus the `cortexenv-js-helper` binary. In
     /// `restricted` mode a missing supervisor fails closed rather than
     /// running the runtime unsupervised.
     pub fn ensure_execution_allowed(
@@ -84,6 +87,12 @@ impl SecurityMode {
                 | Language::JavaScript
                 | Language::Shell
                 | Language::TypeScript
+                | Language::R
+                | Language::Julia
+                | Language::C
+                | Language::Cpp
+                | Language::Go
+                | Language::Rust
                     if supervisor_available =>
                 {
                     Ok(())
@@ -179,6 +188,24 @@ mod tests {
         assert!(SecurityMode::Restricted
             .ensure_execution_allowed(Language::TypeScript, false)
             .is_err());
+        // R/Julia and the C/C++/Go/Rust build profiles (Phase 25) are
+        // allowed in restricted mode only behind the supervisor +
+        // their seccomp allowlists; without them still rejected.
+        for language in [
+            Language::R,
+            Language::Julia,
+            Language::C,
+            Language::Cpp,
+            Language::Go,
+            Language::Rust,
+        ] {
+            assert!(SecurityMode::Restricted
+                .ensure_execution_allowed(language, true)
+                .is_ok());
+            assert!(SecurityMode::Restricted
+                .ensure_execution_allowed(language, false)
+                .is_err());
+        }
         assert!(SecurityMode::HostileCode
             .ensure_execution_allowed(Language::Python, true)
             .is_err());
