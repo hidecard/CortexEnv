@@ -96,7 +96,7 @@ fn usage() -> String {
     "usage: cortexenv-supervisor --workspace <path> --runtime-root <path> \
      --runtime <path> --memory-bytes <n> --timeout-ms <n> \
      --processes <n> --fds <n> [--cgroup-procs <path>] \
-     [--seccomp-profile wasm|python|javascript|shell|r|julia|build] [--require-pivot] [--check] \
+     [--seccomp-profile wasm|python|javascript|shell|r|julia|build|native] [--require-pivot] [--check] \
      [-- <runtime args...>]"
         .to_string()
 }
@@ -155,6 +155,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
                         Some("r") => SeccompProfile::R,
                         Some("julia") => SeccompProfile::Julia,
                         Some("build") => SeccompProfile::Build,
+                        Some("native") => SeccompProfile::Native,
                         _ => return None,
                     };
                 }
@@ -168,6 +169,7 @@ pub fn parse_args(args: Vec<OsString>) -> Option<SupervisorArgs> {
                         | Some("r")
                         | Some("julia")
                         | Some("build")
+                        | Some("native")
                 ) {
                     return None;
                 }
@@ -641,8 +643,8 @@ mod linux {
     /// The grandchild: PID 1 in the new PID namespace. Harden, then exec.
     fn run_grandchild(args: &SupervisorArgs, limits: &ResourceLimits) -> ! {
         // The supervisor installs the seccomp filter before exec only
-        // for the Python, Shell, R, Julia, and Build profiles: they
-        // allow `execve`, which
+        // for the Python, Shell, R, Julia, Build, and Native profiles:
+        // they allow `execve`, which
         // the exec needs. The WASM/JavaScript profiles deny `execve`, so
         // installing them first would make the exec itself fail (EPERM,
         // exit 77); those helpers install their own profile right after
@@ -656,6 +658,7 @@ mod linux {
                     | SeccompProfile::R
                     | SeccompProfile::Julia
                     | SeccompProfile::Build
+                    | SeccompProfile::Native
             ),
             ..ChildIsolationConfig::default()
         };
@@ -893,6 +896,31 @@ mod tests {
         .unwrap();
         #[cfg(target_os = "linux")]
         assert_eq!(shell_args.seccomp_profile, SeccompProfile::Shell);
+        // Phase 26: the build profiles' run child selects `native`.
+        let native_args = parse_args(arg_strings(&[
+            "cortexenv-supervisor",
+            "--workspace",
+            "/tmp/ws",
+            "--runtime-root",
+            "/usr",
+            "--runtime",
+            "/usr/bin/bash",
+            "--memory-bytes",
+            "134217728",
+            "--timeout-ms",
+            "5000",
+            "--processes",
+            "32",
+            "--fds",
+            "64",
+            "--seccomp-profile",
+            "native",
+        ]))
+        .unwrap();
+        #[cfg(target_os = "linux")]
+        assert_eq!(native_args.seccomp_profile, SeccompProfile::Native);
+        #[cfg(not(target_os = "linux"))]
+        let _ = native_args;
         assert!(parse_args(arg_strings(&[
             "cortexenv-supervisor",
             "--workspace",
