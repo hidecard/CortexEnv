@@ -62,6 +62,14 @@ pub enum SeccompProfile {
     /// (cc1/as/ld, compile/link actions) and then execs the built
     /// program. Separate profile so it can diverge.
     Build,
+    /// Allowlist for the run child of a build profile (Phase 26,
+    /// separate build/run environments): `bash` materializes the
+    /// built program from stdin and `exec`s it in a fresh workspace
+    /// where neither the source nor the compiler exists. Base list
+    /// plus process-spawning, like Python — the built program may
+    /// fork/exec. Separate profile so the run environment can be
+    /// tightened independently of the build environment.
+    Native,
 }
 
 /// Compile and install the selected profile on the calling thread.
@@ -278,6 +286,7 @@ fn profile_allowlist(profile: SeccompProfile) -> Vec<i64> {
         SeccompProfile::R => r_allowlist(),
         SeccompProfile::Julia => julia_allowlist(),
         SeccompProfile::Build => build_allowlist(),
+        SeccompProfile::Native => native_allowlist(),
     }
 }
 
@@ -344,6 +353,15 @@ fn build_allowlist() -> Vec<i64> {
     python_allowlist()
 }
 
+/// The Native profile is the base allowlist plus process-spawning:
+/// the run child is `bash` decoding + execing the built program,
+/// and the program itself may fork/exec. Network syscalls stay
+/// denied, and job-control syscalls (`setsid`, `setpgid`) stay
+/// denied so the program cannot escape its process group.
+fn native_allowlist() -> Vec<i64> {
+    python_allowlist()
+}
+
 fn compile_allowlist(allowed_syscalls: &[i64]) -> Result<BpfProgram, SandboxError> {
     let rules = allowed_syscalls
         .iter()
@@ -385,6 +403,7 @@ mod tests {
         assert!(compile_seccomp_profile(SeccompProfile::R).is_ok());
         assert!(compile_seccomp_profile(SeccompProfile::Julia).is_ok());
         assert!(compile_seccomp_profile(SeccompProfile::Build).is_ok());
+        assert!(compile_seccomp_profile(SeccompProfile::Native).is_ok());
     }
 
     #[test]
