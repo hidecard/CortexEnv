@@ -13,10 +13,10 @@
 | `typescript` | `deno_ast` transpile (type-stripping only, NO type checking) + `deno_core` (out-of-process `cortexenv-js-helper` when the Linux supervisor is enabled — transpilation happens inside the helper behind the JavaScript seccomp allowlist; in-process in trusted mode) | deno_ast 0.54.0 (locked in `Cargo.lock`; a test pins the profile string to the lockfile) | UTF-8 source text | Yes | Yes, deadline/interrupt behavior | No hard RSS limit; same as JavaScript | No filesystem: no host paths visible, no file ops exposed | `ResourceLimits::default()` except `process_count: 1` | `deny` | No |
 | `r` | `Rscript` (`CORTEXENV_RSCRIPT` override; `--vanilla -`, source on stdin, no startup files; host install, NOT bundled — missing interpreter is a clear runtime error) | Rscript (system interpreter; selector, like Python) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python | 10 s timeout, 512 MiB memory, 32 processes, 64 fds, 1 MiB output | `deny` | No |
 | `julia` | `julia` (`CORTEXENV_JULIA` override; `--startup-file=no --history-file=no -`, source on stdin; depot inside the workspace, `JULIA_NUM_THREADS=1`; host install, NOT bundled) | julia (system interpreter; selector) | UTF-8 source text | Yes | Yes, supervised child deadline | Yes when optional cgroup v2 is configured | Same as Python | 30 s timeout, 2 GiB memory, 32 processes, 64 fds, 1 MiB output | `deny` | No |
-| `c` | `gcc` build profile (`CORTEXENV_CC` override; bash wrapper: source to `main.c`, `gcc -O2 -std=c11 -Wall -Wextra -o prog`, `exec ./prog`; Linux-only) | gcc (system compiler; selector) | UTF-8 source text | Yes | Yes, one deadline covers compile + run | Yes when optional cgroup v2 is configured | Same as Python | 30 s timeout, 1 GiB memory, 128 processes, 256 fds, 1 MiB output | `deny` | No |
-| `cpp` | `g++` build profile (`CORTEXENV_CXX` override; `main.cpp`, `-O2 -std=c++17 -Wall -Wextra`; Linux-only) | g++ (system compiler; selector) | UTF-8 source text | Yes | Yes, compile + run | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
-| `go` | `go` build profile (`CORTEXENV_GO` override; single-file `go build`, stdlib only, `GOPROXY=off`, `GOTOOLCHAIN=local`, workspace-local `GOCACHE`/`GOPATH`; Linux-only) | go (system toolchain; selector) | UTF-8 source text | Yes | Yes, compile + run | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
-| `rust` | `rustc` build profile (`CORTEXENV_RUSTC` override; single file, `--edition=2021 -O`, no Cargo/crates; Linux-only) | rustc (system compiler; selector) | UTF-8 source text | Yes | Yes, compile + run | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
+| `c` | `gcc` build profile (`CORTEXENV_CC` override; separate build/run children (Phase 26): build child compiles `main.c` with `gcc -O2 -std=c11 -Wall -Wextra -o prog` behind the `build` seccomp profile, run child materializes `prog` from base64 stdin and `exec`s it behind the `native` profile in a fresh workspace with no source file; Linux-only) | gcc (system compiler; selector) | UTF-8 source text | Yes | Yes, one request deadline covers both stages (build capped at 2/3) | Yes when optional cgroup v2 is configured | Same as Python | 30 s timeout, 1 GiB memory, 128 processes, 256 fds, 1 MiB output | `deny` | No |
+| `cpp` | `g++` build profile (`CORTEXENV_CXX` override; `main.cpp`, `-O2 -std=c++17 -Wall -Wextra`; Linux-only) | g++ (system compiler; selector) | UTF-8 source text | Yes | Yes, compile + run stages | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
+| `go` | `go` build profile (`CORTEXENV_GO` override; single-file `go build`, stdlib only, `GOPROXY=off`, `GOTOOLCHAIN=local`, workspace-local `GOCACHE`/`GOPATH`; Linux-only) | go (system toolchain; selector) | UTF-8 source text | Yes | Yes, compile + run stages | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
+| `rust` | `rustc` build profile (`CORTEXENV_RUSTC` override; single file, `--edition=2021 -O`, no Cargo/crates; Linux-only) | rustc (system compiler; selector) | UTF-8 source text | Yes | Yes, compile + run stages | Yes when optional cgroup v2 is configured | Same as Python | Same as `c` | `deny` | No |
 
 Phase 25 (R/Julia + C/C++/Go/Rust build profiles): R and Julia are
 host interpreters, not bundled — resolution is the override variable
@@ -26,11 +26,20 @@ language. In `restricted` mode the interpreter/compiler must live
 under `/usr` (the supervisor rootfs binds only `/usr` read-only):
 distro packages satisfy this; a home-directory rustup, a
 `/usr/local/go` install, or a user-local Julia does not and fails
-inside the rootfs. Build profiles compile and run in the same child
-under one deadline (a separate build environment is still deferred,
-TODO 385); a compile failure is the compiler's exit code with its
-diagnostics on stderr, and the built program's stdin is the source
-stream, so it reads EOF. Go's cold build cache may exceed the
+inside the rootfs. Build profiles compile and run in separate
+environments (Phase 26, TODO 385): a build child (compiler, source
+file, `build` seccomp profile) and a run child (fresh workspace,
+`native` seccomp profile, no source file and no compiler
+environment), with only the built binary crossing between them
+(collected as an artifact, base64 over stdin, capped at the 10 MiB
+artifact limit). One request deadline covers both stages — the
+build stage is capped at two thirds of it and the run stage gets
+the remainder. A compile failure is the compiler's exit code with
+its diagnostics on stderr and nothing runs; on success compiler
+warnings precede the program's output. The built program's stdin
+is consumed by the wrapper, so it reads EOF. The run wrapper needs
+coreutils `base64` on the host `PATH` (under `/usr` in restricted
+mode). Go's cold build cache may exceed the
 64 MiB supervised workspace tmpfs. Build profiles are Linux-only in
 this phase; other platforms get a clear runtime error.
 
