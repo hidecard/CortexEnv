@@ -834,17 +834,27 @@ mod tests {
             "import subprocess,time; subprocess.Popen([{python_literal}, '-I', '-S', '-c', {descendant_argument}]); print('spawned', flush=True); time.sleep(30)"
         );
         let mut limits = ResourceLimits::default();
-        limits.timeout_ms = 500;
+        // Phase 26 flake hardening: 500 ms was not enough headroom
+        // for supervisor + interpreter startup under parallel test
+        // load (the parent was killed before it printed "spawned",
+        // twice in this VM). 3 s still proves the timeout kill —
+        // parent and descendant both sleep 30 s — without racing
+        // startup. The descendant-gone check polls to a deadline
+        // instead of one fixed sleep, for the same reason.
+        limits.timeout_ms = 3_000;
         let Some(result) = supervised_with_limits(&source, limits).await else {
             return;
         };
         assert!(result.timed_out, "{result:?}");
         assert!(result.stdout.contains("spawned"), "{result:?}");
-        tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
-        assert!(
-            !process_with_cmdline_containing(&needle),
-            "a supervised descendant survived its parent"
-        );
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while process_with_cmdline_containing(&needle) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a supervised descendant survived its parent"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     /// Escape tests for the pivot_root minimal rootfs. They assert the
