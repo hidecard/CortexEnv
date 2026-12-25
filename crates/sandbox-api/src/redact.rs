@@ -1,10 +1,14 @@
 //! Secret redaction for server logs, audit details, and error messages.
 //!
-//! Redaction applies to *server-side* text: log lines, audit event details,
-//! and error messages. It deliberately does NOT alter execution stdout,
-//! stderr, or artifact bytes — those are the user's own program output and
-//! redacting them would corrupt results. Artifact and job *metadata* shown
-//! in logs is redacted through this module.
+//! Redaction always applies to *server-side* text: log lines, audit event
+//! details, and error messages. Execution stdout, stderr, and artifact
+//! bytes are the user's own program output, so they are NOT redacted by
+//! default — redacting them would corrupt results. Operators who would
+//! rather lose byte-faithfulness than risk a guest echoing a credential
+//! into stored output can opt in with `CORTEXENV_REDACT_GUEST_OUTPUT=true`
+//! (Phase 27, TODO 238): stdout/stderr and UTF-8 artifact bytes then pass
+//! through [`redact_secrets`] before they are returned or persisted.
+//! Binary artifacts are never altered.
 
 /// Redact secrets from a string.
 ///
@@ -107,6 +111,18 @@ pub fn redact_secrets(text: &str) -> String {
     out
 }
 
+/// Redact secrets from guest artifact bytes (Phase 27 opt-in path).
+///
+/// Only valid UTF-8 artifacts are redacted; binary bytes are returned
+/// unchanged so compiled programs, images, and archives are never
+/// corrupted. Returns the (possibly unchanged) bytes.
+pub fn redact_artifact_bytes(bytes: Vec<u8>) -> Vec<u8> {
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => redact_secrets(text).into_bytes(),
+        Err(_) => bytes,
+    }
+}
+
 fn find_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
     haystack
         .as_bytes()
@@ -134,6 +150,20 @@ mod tests {
         assert_eq!(
             redact_secrets("API_KEY=xyz and api-key: Bearer tok"),
             "API_KEY=[REDACTED] and api-key: Bearer [REDACTED]"
+        );
+    }
+
+    #[test]
+    fn artifact_bytes_redact_utf8_and_leave_binary_alone() {
+        assert_eq!(
+            redact_artifact_bytes(b"report api_key=xyz done".to_vec()),
+            b"report api_key=[REDACTED] done".to_vec()
+        );
+        let binary = vec![0x7f, b'E', b'L', b'F', 0x00, 0xff, 0xfe];
+        assert_eq!(redact_artifact_bytes(binary.clone()), binary);
+        assert_eq!(
+            redact_artifact_bytes(b"plain text".to_vec()),
+            b"plain text".to_vec()
         );
     }
 }

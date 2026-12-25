@@ -156,6 +156,12 @@ pub struct AppState {
     /// the `X-Approval-Id` header (`CORTEXENV_REQUIRE_DELETE_APPROVAL`).
     /// Off by default so the Phase 8 history flow keeps working.
     pub require_delete_approval: Arc<std::sync::atomic::AtomicBool>,
+    /// When true, guest stdout/stderr and UTF-8 artifact bytes are
+    /// secret-redacted before being returned or persisted
+    /// (`CORTEXENV_REDACT_GUEST_OUTPUT`, Phase 27). Off by default:
+    /// guest output is the user's own program output and stays
+    /// byte-faithful unless the operator opts in.
+    pub redact_guest_output: Arc<std::sync::atomic::AtomicBool>,
     /// Principals-file API-key entries (key, principal).
     principals: Arc<Vec<(String, Principal)>>,
     /// Principals already seen in this process (for first-login audit).
@@ -198,6 +204,27 @@ impl AppState {
         self.audit
             .append(actor, org, event, job_id, artifact, detail);
         self.metrics.record_audit_event();
+    }
+
+    /// Redact guest stdout/stderr in place when the operator opted in
+    /// (`CORTEXENV_REDACT_GUEST_OUTPUT`, Phase 27). No-op by default so
+    /// guest output stays byte-faithful.
+    pub fn maybe_redact_result(&self, result: &mut ExecutionResult) {
+        if self.redact_guest_output.load(Ordering::Relaxed) {
+            result.stdout = crate::redact::redact_secrets(&result.stdout);
+            result.stderr = crate::redact::redact_secrets(&result.stderr);
+        }
+    }
+
+    /// Redact guest artifact bytes when the operator opted in
+    /// (Phase 27). UTF-8 artifacts only; binary bytes pass through
+    /// unchanged. No-op by default.
+    pub fn maybe_redact_artifact(&self, bytes: Vec<u8>) -> Vec<u8> {
+        if self.redact_guest_output.load(Ordering::Relaxed) {
+            crate::redact::redact_artifact_bytes(bytes)
+        } else {
+            bytes
+        }
     }
 
     /// Enforce the durable daily quota for one submission (Phase 14).
@@ -1096,6 +1123,11 @@ fn router_with_options(
                 .map(|value| value.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
         )),
+        redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(
+            std::env::var("CORTEXENV_REDACT_GUEST_OUTPUT")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+        )),
         principals,
         seen_principals: Arc::new(dashmap::DashSet::new()),
     };
@@ -1362,9 +1394,13 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
     let outcome = inner.await;
     state.running.remove(&id);
     match outcome {
-        Ok(Ok(exec_result)) => {
-            for entry in &exec_result.artifacts {
+        Ok(Ok(mut exec_result)) => {
+            // Phase 27: opt-in guest-output redaction, applied before
+            // the result or its artifacts are persisted.
+            state.maybe_redact_result(&mut exec_result);
+            for entry in &mut exec_result.artifacts {
                 if let Ok(bytes) = std::fs::read(staging_cleanup.join(&entry.sha256)) {
+                    let bytes = state.maybe_redact_artifact(bytes);
                     // Phase 16: a runtime-collected artifact that would
                     // push the project past its storage limit is not
                     // stored (the job itself still completes).
@@ -1376,14 +1412,19 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                             continue;
                         }
                     }
-                    let _ = state.jobs.store_artifact(
+                    if let Ok(meta) = state.jobs.store_artifact(
                         &bytes,
                         &entry.media_type,
                         owner.clone(),
                         Some(id),
                         project_id,
                         configured_artifact_ttl_days(),
-                    );
+                    ) {
+                        // Phase 27: redaction may have changed the bytes;
+                        // the manifest must name what was actually stored.
+                        entry.sha256 = meta.sha256;
+                        entry.size_bytes = meta.size_bytes;
+                    }
                 }
             }
             let _ = std::fs::remove_dir_all(&staging_cleanup);
@@ -2434,7 +2475,7 @@ async fn execute(
     } else {
         None
     };
-    let result = state
+    let mut result = state
         .runtime
         .execute_with_artifact_dir(request, staging.as_deref())
         .await
@@ -2442,10 +2483,15 @@ async fn execute(
             tracing::warn!(request_id = %request_id, error = %crate::redact::redact_secrets(&error.to_string()), "sandbox execution failed");
             client_safe_error(&error)
         });
-    if let Ok(result) = &result {
+    // Phase 27: opt-in guest-output redaction before return/persist.
+    if let Ok(result) = &mut result {
+        state.maybe_redact_result(result);
+    }
+    if let Ok(result) = &mut result {
         if let Some(staging) = staging {
-            for entry in &result.artifacts {
+            for entry in &mut result.artifacts {
                 if let Ok(bytes) = std::fs::read(staging.join(&entry.sha256)) {
+                    let bytes = state.maybe_redact_artifact(bytes);
                     // Phase 16: a runtime-collected artifact that would
                     // push the project past its storage limit is not
                     // stored (the execution itself still succeeds; the
@@ -2459,14 +2505,18 @@ async fn execute(
                             continue;
                         }
                     }
-                    let _ = state.jobs.store_artifact(
+                    if let Ok(meta) = state.jobs.store_artifact(
                         &bytes,
                         &entry.media_type,
                         principal.as_ref().map(|p| p.id.clone()),
                         None,
                         project.as_ref().map(|project| project.id),
                         configured_artifact_ttl_days(),
-                    );
+                    ) {
+                        // Phase 27: manifest names what was stored.
+                        entry.sha256 = meta.sha256;
+                        entry.size_bytes = meta.size_bytes;
+                    }
                 }
             }
             let _ = std::fs::remove_dir_all(&staging);
@@ -3677,6 +3727,7 @@ mod tests {
             audit: Arc::new(AuditLog::new_memory()),
             approvals: Arc::new(ApprovalStore::new()),
             require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
         };
@@ -3723,6 +3774,7 @@ mod tests {
             audit: Arc::new(AuditLog::new_memory()),
             approvals: Arc::new(ApprovalStore::new()),
             require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
         };
@@ -4768,6 +4820,7 @@ mod tests {
             audit: Arc::new(AuditLog::new_memory()),
             approvals: Arc::new(ApprovalStore::new()),
             require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
         }
@@ -5536,6 +5589,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn guest_output_redaction_is_opt_in() {
+        // Phase 27 (TODO 238): guest stdout/stderr stay byte-faithful by
+        // default; with CORTEXENV_REDACT_GUEST_OUTPUT on, secrets in
+        // guest output are redacted before the result is returned.
+        let code =
+            "import sys; print('api_key=supersecret123'); print('token=abc123', file=sys.stderr)";
+
+        let state = run_test_state(None, None);
+        let (app, _) = router_from_state(Arc::new(state));
+        let (status, value) = post_json_value(app, "/v1/execute", python_body(code)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["stdout"], "api_key=supersecret123\n", "{value}");
+        assert_eq!(value["stderr"], "token=abc123\n", "{value}");
+
+        let state = run_test_state(None, None);
+        state.redact_guest_output.store(true, Ordering::Relaxed);
+        let (app, _) = router_from_state(Arc::new(state));
+        let (status, value) = post_json_value(app, "/v1/execute", python_body(code)).await;
+        assert_eq!(status, StatusCode::OK, "{value}");
+        assert_eq!(value["stdout"], "api_key=[REDACTED]\n", "{value}");
+        assert_eq!(value["stderr"], "token=[REDACTED]\n", "{value}");
+    }
+
+    #[tokio::test]
     async fn async_job_nonzero_exit_reports_failed() {
         // Phase 17 regression test: a program that exits non-zero is a
         // failed job, not a completed one. The exit code and stderr are
@@ -5750,6 +5827,7 @@ mod tests {
             audit: Arc::new(AuditLog::new_memory()),
             approvals: Arc::new(ApprovalStore::new()),
             require_delete_approval: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
         };
