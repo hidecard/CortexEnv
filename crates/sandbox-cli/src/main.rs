@@ -1,4 +1,6 @@
 //! Local CLI for smoke-testing execution and managing durable job data.
+
+mod local;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sandbox_agent::{
@@ -85,6 +87,61 @@ enum Commands {
     Agent {
         #[command(subcommand)]
         command: AgentCommands,
+    },
+    /// Local engine lifecycle (Phase 27): start, stop, status, restart
+    /// a local cortexenv-server process.
+    Local {
+        #[command(subcommand)]
+        command: LocalCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum LocalCommands {
+    /// Start the local server detached and wait for /health.
+    /// Configuration (API key, JWT secret, …) comes from the
+    /// environment, exactly as when running cortexenv-server directly.
+    Start {
+        /// Data directory (pidfile, server.log, durable job data).
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        /// Bind address.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        /// cortexenv-server binary (default: sibling of this CLI, then PATH).
+        #[arg(long)]
+        server_bin: Option<PathBuf>,
+    },
+    /// Stop the local server (SIGTERM; graceful job drain).
+    Stop {
+        /// Data directory holding the pidfile.
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        /// Seconds to wait for exit before failing.
+        #[arg(long, default_value_t = 40)]
+        timeout_secs: u64,
+    },
+    /// Show whether the local server is running and healthy
+    /// (non-zero exit when it is not).
+    Status {
+        /// Data directory holding the pidfile.
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+    /// Stop (if running) then start the local server.
+    Restart {
+        /// Data directory (pidfile, server.log, durable job data).
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        /// Bind address.
+        #[arg(long, default_value = "127.0.0.1:8080")]
+        bind: String,
+        /// cortexenv-server binary (default: sibling of this CLI, then PATH).
+        #[arg(long)]
+        server_bin: Option<PathBuf>,
+        /// Seconds to wait for the old process to exit.
+        #[arg(long, default_value_t = 40)]
+        timeout_secs: u64,
     },
 }
 
@@ -196,6 +253,7 @@ async fn main() -> Result<()> {
             }
         }
         Some(Commands::Agent { command }) => agent_command(command).await,
+        Some(Commands::Local { command }) => local_command(command),
         None => {
             let file = args.file.context("a WASM file is required (see --help)")?;
             run_wasm(file, args.timeout_ms).await
@@ -317,4 +375,48 @@ async fn run_wasm(file: PathBuf, timeout_ms: u64) -> Result<()> {
     let result = Runtime::default().execute(request).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);
     Ok(())
+}
+
+/// Local engine lifecycle subcommands (Phase 27).
+fn local_command(command: LocalCommands) -> Result<()> {
+    match command {
+        LocalCommands::Start {
+            data_dir,
+            bind,
+            server_bin,
+        } => local::start(&local::LocalOptions {
+            data_dir,
+            bind,
+            server_bin,
+        }),
+        LocalCommands::Stop {
+            data_dir,
+            timeout_secs,
+        } => local::stop(
+            &local::LocalOptions {
+                data_dir,
+                bind: String::new(),
+                server_bin: None,
+            },
+            timeout_secs,
+        ),
+        LocalCommands::Status { data_dir } => local::status(&local::LocalOptions {
+            data_dir,
+            bind: String::new(),
+            server_bin: None,
+        }),
+        LocalCommands::Restart {
+            data_dir,
+            bind,
+            server_bin,
+            timeout_secs,
+        } => local::restart(
+            &local::LocalOptions {
+                data_dir,
+                bind,
+                server_bin,
+            },
+            timeout_secs,
+        ),
+    }
 }
