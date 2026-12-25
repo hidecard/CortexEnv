@@ -312,6 +312,27 @@ paths:
                 type: array
                 items: { $ref: '#/components/schemas/AgentSession' }
         '401': { $ref: '#/components/responses/Unauthorized' }
+  /v1/agent/sessions/import:
+    post:
+      operationId: importAgentSession
+      summary: Import a full agent session for local/remote sync (Phase 28)
+      description: >
+        Preserves the session id and history. Ownership is forced to
+        the calling principal; an existing id is 409, never an
+        overwrite. Used by `cortexenv sync push`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentSession' }
+      responses:
+        '201':
+          description: Imported session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentSession' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '409': { description: Session id already exists. }
   /v1/agent/sessions/{id}:
     get:
       operationId: getAgentSession

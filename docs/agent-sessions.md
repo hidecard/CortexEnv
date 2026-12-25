@@ -33,6 +33,7 @@ Serialize/Deserialize so steps round-trip through JSON.
 | Method | Route | Notes |
 |---|---|---|
 | `POST` | `/v1/agent/sessions` | Body `{"title": "..."}` (optional); `201` + full session. |
+| `POST` | `/v1/agent/sessions/import` | Full session JSON (Phase 28 sync); id/history preserved, owner forced to caller, existing id `409`. |
 | `GET` | `/v1/agent/sessions` | Owner-scoped list (Operators see all). |
 | `GET` | `/v1/agent/sessions/{id}` | Full session incl. messages + steps. |
 | `DELETE` | `/v1/agent/sessions/{id}` | `204`. |
@@ -108,3 +109,29 @@ end-to-end with the real ReAct loop incl. 422 partial persistence,
 run owner scoping). CLI session commands were verified end-to-end against
 a temp data dir (create/list/show/delete; run fails closed without
 LLM env).
+
+## Local/remote synchronization (Phase 28)
+
+`cortexenv sync push|pull` copies sessions between a local data
+directory and a remote CortexEnv API, preserving ids and history:
+
+```sh
+# Local -> remote (never overwrites; existing ids are skipped)
+cortexenv sync push --data-dir cortexenv-data \
+  --url https://cortex.example.com --api-key "$CORTEXENV_API_KEY"
+
+# Remote -> local (--force overwrites local copies of the same id)
+cortexenv sync pull --data-dir cortexenv-data \
+  --url https://cortex.example.com
+```
+
+Credentials: `--api-key` / `CORTEXENV_API_KEY` (sent as `X-API-Key`)
+or `--token` / `CORTEXENV_TOKEN` (Bearer). Push uses
+`POST /v1/agent/sessions/import`, which forces ownership to the
+calling principal and answers `409` for an existing id, so an import
+cannot forge another tenant's owner or clobber remote state. Sync is
+session-scoped by design: jobs, artifacts, and projects stay on the
+node that produced them (backup/restore covers whole-directory
+moves). Tests: 2 CLI sync tests against a stub API (push/pull
+round-trip idempotent, `--force` overwrite) + 2 API import tests
+(id preserved + 409 on re-import, ownership forced to caller).
