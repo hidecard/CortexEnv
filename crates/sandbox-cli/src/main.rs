@@ -1,6 +1,8 @@
 //! Local CLI for smoke-testing execution and managing durable job data.
 
+mod cache;
 mod local;
+mod sync;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sandbox_agent::{
@@ -93,6 +95,122 @@ enum Commands {
     Local {
         #[command(subcommand)]
         command: LocalCommands,
+    },
+    /// Offline package/model cache (Phase 28): content-addressed
+    /// store for wheels, model weights, and other blobs.
+    Cache {
+        #[command(subcommand)]
+        command: CacheCommands,
+    },
+    /// Local/remote synchronization (Phase 28): copy agent sessions
+    /// between a local data directory and a remote CortexEnv API.
+    Sync {
+        #[command(subcommand)]
+        command: SyncCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CacheCommands {
+    /// Add a file to the cache (identical content stored once).
+    Add {
+        /// File to cache.
+        file: PathBuf,
+        /// Entry name (default: the file name).
+        #[arg(long)]
+        name: Option<String>,
+        /// Entry kind: wheel, model, or file.
+        #[arg(long, default_value = "file")]
+        kind: String,
+        /// Cache directory (default: CORTEXENV_CACHE_DIR or
+        /// <data-dir>/cache).
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        /// Data directory (for the default cache location).
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+    /// List cache entries.
+    List {
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+    /// Rehash every object; non-zero exit when anything is
+    /// missing or corrupt.
+    Verify {
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+    /// Evict oldest entries until the cache fits --max-bytes.
+    Prune {
+        /// Byte budget for referenced objects.
+        #[arg(long)]
+        max_bytes: u64,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+    /// Print the object path for an entry (for scripts).
+    Path {
+        /// Entry name.
+        name: String,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+    /// Copy entries into a directory under their names (e.g. a
+    /// wheelhouse for an offline image build).
+    Export {
+        /// Destination directory.
+        #[arg(long)]
+        out: PathBuf,
+        /// Only export this kind (e.g. wheel).
+        #[arg(long)]
+        kind: Option<String>,
+        #[arg(long)]
+        cache_dir: Option<PathBuf>,
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SyncCommands {
+    /// Push local sessions the remote does not have (never
+    /// overwrites remote state).
+    Push {
+        /// Local data directory holding the session store.
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        /// Remote CortexEnv base URL.
+        #[arg(long)]
+        url: String,
+        /// API key (default: CORTEXENV_API_KEY), sent as X-API-Key.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Bearer token (default: CORTEXENV_TOKEN).
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Pull remote sessions missing locally.
+    Pull {
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        api_key: Option<String>,
+        #[arg(long)]
+        token: Option<String>,
+        /// Overwrite local copies of the same session id.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
 }
 
@@ -254,6 +372,8 @@ async fn main() -> Result<()> {
         }
         Some(Commands::Agent { command }) => agent_command(command).await,
         Some(Commands::Local { command }) => local_command(command),
+        Some(Commands::Cache { command }) => cache_command(command),
+        Some(Commands::Sync { command }) => sync_command(command).await,
         None => {
             let file = args.file.context("a WASM file is required (see --help)")?;
             run_wasm(file, args.timeout_ms).await
@@ -418,5 +538,140 @@ fn local_command(command: LocalCommands) -> Result<()> {
             },
             timeout_secs,
         ),
+    }
+}
+
+/// Offline package/model cache subcommands (Phase 28).
+fn cache_command(command: CacheCommands) -> Result<()> {
+    fn open(cache_dir: Option<PathBuf>, data_dir: PathBuf) -> Result<cache::Cache> {
+        cache::Cache::open(cache::resolve_cache_dir(cache_dir, &data_dir))
+    }
+    match command {
+        CacheCommands::Add {
+            file,
+            name,
+            kind,
+            cache_dir,
+            data_dir,
+        } => {
+            let cache = open(cache_dir, data_dir)?;
+            let entry = cache.add(&file, name, &kind)?;
+            println!(
+                "{} {} {} bytes sha256={}",
+                entry.kind, entry.name, entry.size, entry.sha256
+            );
+            Ok(())
+        }
+        CacheCommands::List {
+            cache_dir,
+            data_dir,
+        } => {
+            let cache = open(cache_dir, data_dir)?;
+            for entry in cache.list()? {
+                println!(
+                    "{} {} {} bytes sha256={}",
+                    entry.kind, entry.name, entry.size, entry.sha256
+                );
+            }
+            Ok(())
+        }
+        CacheCommands::Verify {
+            cache_dir,
+            data_dir,
+        } => {
+            let cache = open(cache_dir, data_dir)?;
+            let problems = cache.verify()?;
+            if problems.is_empty() {
+                println!("cache OK ({} entries)", cache.list()?.len());
+                Ok(())
+            } else {
+                for problem in &problems {
+                    println!("{problem}");
+                }
+                anyhow::bail!("cache verification failed ({} problems)", problems.len())
+            }
+        }
+        CacheCommands::Prune {
+            max_bytes,
+            cache_dir,
+            data_dir,
+        } => {
+            let cache = open(cache_dir, data_dir)?;
+            let evicted = cache.prune(max_bytes)?;
+            for name in &evicted {
+                println!("evicted {name}");
+            }
+            println!("pruned {} entries", evicted.len());
+            Ok(())
+        }
+        CacheCommands::Path {
+            name,
+            cache_dir,
+            data_dir,
+        } => {
+            let cache = open(cache_dir, data_dir)?;
+            println!("{}", cache.path(&name)?.display());
+            Ok(())
+        }
+        CacheCommands::Export {
+            out,
+            kind,
+            cache_dir,
+            data_dir,
+        } => {
+            let cache = open(cache_dir, data_dir)?;
+            let exported = cache.export(&out, kind.as_deref())?;
+            for name in &exported {
+                println!("exported {name}");
+            }
+            println!("exported {} entries to {}", exported.len(), out.display());
+            Ok(())
+        }
+    }
+}
+
+/// Local/remote synchronization subcommands (Phase 28).
+async fn sync_command(command: SyncCommands) -> Result<()> {
+    fn options(
+        data_dir: PathBuf,
+        url: String,
+        api_key: Option<String>,
+        token: Option<String>,
+    ) -> sync::SyncOptions {
+        sync::SyncOptions {
+            data_dir,
+            url,
+            api_key: api_key.or_else(|| std::env::var("CORTEXENV_API_KEY").ok()),
+            token: token.or_else(|| std::env::var("CORTEXENV_TOKEN").ok()),
+        }
+    }
+    match command {
+        SyncCommands::Push {
+            data_dir,
+            url,
+            api_key,
+            token,
+        } => {
+            let report = sync::push(&options(data_dir, url, api_key, token)).await?;
+            println!(
+                "pushed {} sessions ({} already on remote)",
+                report.copied, report.skipped
+            );
+            Ok(())
+        }
+        SyncCommands::Pull {
+            data_dir,
+            url,
+            api_key,
+            token,
+            force,
+        } => {
+            let report = sync::pull(&options(data_dir, url, api_key, token), force).await?;
+            println!(
+                "pulled {} sessions ({} already local)",
+                report.copied, report.skipped
+            );
+            Ok(())
+        }
     }
 }
