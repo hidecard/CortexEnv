@@ -1,0 +1,38 @@
+#!/bin/bash
+# CortexEnv single-node bootstrap (example — see README.md).
+set -euo pipefail
+
+apt-get update
+apt-get install -y docker.io
+systemctl enable --now docker
+
+# Persistent data volume (attached as /dev/sdf; NVMe instances expose it
+# as /dev/nvme1n1). Format only when blank so restarts keep job data.
+DEVICE=""
+for candidate in /dev/nvme1n1 /dev/xvdf /dev/sdf; do
+  if [ -b "$candidate" ]; then
+    DEVICE="$candidate"
+    break
+  fi
+done
+mkdir -p /var/lib/cortexenv
+if [ -n "$DEVICE" ]; then
+  if ! blkid "$DEVICE" >/dev/null 2>&1; then
+    mkfs.ext4 "$DEVICE"
+  fi
+  mount "$DEVICE" /var/lib/cortexenv
+  echo "$DEVICE /var/lib/cortexenv ext4 defaults,nofail 0 2" >> /etc/fstab
+fi
+# The image runs as uid 10001 (see Dockerfile); the data dir must be
+# writable by that user or the server cannot persist jobs.
+chown 10001:10001 /var/lib/cortexenv
+
+docker run -d \
+  --name cortexenv \
+  --restart unless-stopped \
+  -p ${api_port}:8080 \
+  -v /var/lib/cortexenv:/data \
+  -e CORTEXENV_BIND=0.0.0.0:8080 \
+  -e CORTEXENV_DATA_DIR=/data \
+  -e CORTEXENV_API_KEY='${api_key}' \
+  ${container_image}
