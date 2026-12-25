@@ -235,7 +235,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [x] Audit event schema သတ်မှတ်ရန် (Phase 6: hash-chained JSONL schema in `audit.rs`)
 - [x] Login, execution, download, policy change, deletion event များ audit လုပ်ရန် (DONE Phase 19: general policy-change endpoint `PATCH /v1/projects/:id/policy` (owner or Operator+ only, at least one field must change, 400 otherwise) records `project.policy_changed` with before/after values, pinned by test `project_policy_changes_are_audited`; membership events were already done in Phase 18. OpenAPI + docs/projects.md updated.)
 - [x] Audit log append-only policy သတ်မှတ်ရန် (Phase 6: append-only JSONL with SHA-256 hash chain + `verify()`)
-- [ ] Logs, artifacts, stdout/stderr ထဲ secret redaction ထည့်ရန် (partial: server logs, audit details, error messages redacted in Phase 6; execution stdout/stderr and artifact bytes deliberately NOT redacted — user program output)
+- [x] Logs, artifacts, stdout/stderr ထဲ secret redaction ထည့်ရန် — server logs, audit details, error messages always redacted (Phase 6); Phase 27 completes the item with opt-in guest-output redaction: `CORTEXENV_REDACT_GUEST_OUTPUT=true` secret-redacts guest stdout/stderr and UTF-8 artifact bytes before return/persistence (sync + async paths, manifest sha/size patched to the stored bytes; binary artifacts never altered). Default OFF so guest output stays byte-faithful unless the operator opts in — see docs/safe-defaults.md
 - [x] Tenant-isolation tests ထည့်ရန် (Phase 6: `tenant_isolation_between_jwt_principals` + audit admin test)
 - [x] Data retention and deletion enforcement ထည့်ရန် (Phase 5 retention sweep + Phase 6 delete role gate)
 
@@ -389,7 +389,7 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 - [ ] Redis and distributed queue
 - [x] Kubernetes/Helm — Phase 20: `deploy/kubernetes/` (Namespace, ConfigMap, Secret templates, PVC 10Gi RWO, ServiceAccount with no Role, Deployment 1 replica Recreate uid 10001 non-root read-only-rootfs drop-ALL, ClusterIP Service, TLS Ingress, default-deny NetworkPolicy, PDB) + `deploy/helm/cortexenv/` chart (same objects, values for image/host/secrets/persistence/resources) + `scripts/validate-k8s.sh` (PyYAML parse + structural checks, secret-placeholder check, `helm lint`, `helm template` default + custom values) + `docs/kubernetes.md`; validated in VM (helm 3.17.3), NOT applied to a real cluster yet
 - [ ] Autoscaling
-- [ ] Terraform examples
+- [x] Terraform examples — Phase 27: `deploy/terraform/` single-node AWS EC2 example (Debian 12, Docker image via user_data, encrypted EBS data volume chowned to container uid 10001, security group restricted to `allowed_cidr_blocks` placeholder CIDR, IMDSv2 required, `api_key` variable sensitive with no default) + `scripts/validate-terraform.py` structural checks (23 checks: required blocks, balanced braces, no hardcoded secrets); EXAMPLE ONLY — not applied to a real AWS account, no terraform binary in the dev VM so no `terraform validate`/`plan` evidence
 - [ ] Multi-region/data residency
 
 ## Developer integrations
@@ -403,13 +403,13 @@ Phase 1 test scripts are available under [`scripts/security`](scripts/security/)
 
 ## Desktop/offline
 - [ ] Tauri desktop app
-- [ ] Local engine lifecycle
+- [x] Local engine lifecycle — Phase 27: `cortexenv local start|stop|status|restart` in `crates/sandbox-cli/src/local.rs` (detached `cortexenv-server` spawn, sibling/PATH/`--server-bin`/`CORTEXENV_SERVER_BIN` resolution, pidfile + `server.log` in the data dir, `/health` wait on start, SIGTERM graceful-drain stop on Unix / taskkill on Windows, stale-pidfile handling, status non-zero exit when not running; config from operator env, only bind/data-dir set for the child); unit tests + live start/status/restart/stop verification in the dev VM
 - [ ] Offline package/model cache
 - [ ] Windows/macOS/Linux packages
 - [ ] Local/remote synchronization
 
 ## Advanced domain profiles
-- [ ] Web framework templates
+- [x] Web framework templates — Phase 27: `templates/` Flask (`flask/app.py`), FastAPI (`fastapi/app.py`), Express (`express/server.js` + package.json) starter apps exposing `POST /run` backed by CortexEnv `POST /v1/execute`, env-configured URL/API key, stdlib/fetch HTTP only; validated by `scripts/validate-templates.py` (28 checks: python compile, `node --check`, env usage, no hardcoded key, OpenAPI drift guard); EXAMPLES ONLY — not run against live framework deployments
 - [ ] GPU/ML profiles
 - [ ] Cybersecurity lab
 - [ ] IoT/device gateway
