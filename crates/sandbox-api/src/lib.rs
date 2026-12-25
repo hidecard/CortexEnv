@@ -1206,6 +1206,7 @@ fn router_from_state(state: Arc<AppState>) -> (Router, Arc<AppState>) {
             "/v1/agent/sessions",
             post(create_agent_session).get(list_agent_sessions),
         )
+        .route("/v1/agent/sessions/import", post(import_agent_session))
         .route(
             "/v1/agent/sessions/:id",
             get(get_agent_session).delete(delete_agent_session),
@@ -2279,6 +2280,30 @@ async fn create_agent_session(
         .to_string();
     let owner = principal.as_ref().map(|principal| principal.id.clone());
     let session = AgentSession::new(owner, title);
+    state
+        .sessions
+        .create(session.clone())
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+/// Import a full agent session (Phase 28, local/remote sync). The
+/// session id and history are preserved so `cortexenv sync push` is
+/// idempotent by id: re-importing an existing id is 409, never an
+/// overwrite. Ownership is forced to the calling principal — an
+/// import cannot forge another tenant's owner. In open mode (no auth
+/// configured) the imported owner is kept as sent.
+async fn import_agent_session(
+    State(state): State<AppState>,
+    Extension(principal): Extension<Option<Principal>>,
+    Json(mut session): Json<AgentSession>,
+) -> Result<(StatusCode, Json<AgentSession>), (StatusCode, String)> {
+    if let Some(principal) = &principal {
+        session.owner = Some(principal.id.clone());
+    }
+    if state.sessions.get(&session.id).is_some() {
+        return Err((StatusCode::CONFLICT, "session already exists".to_string()));
+    }
     state
         .sessions
         .create(session.clone())
@@ -4702,6 +4727,69 @@ mod tests {
             "GET",
             format!("/v1/agent/sessions/{id}"),
             None,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn agent_session_import_preserves_id_and_conflicts_on_reimport() {
+        let app = router(Arc::new(Runtime::default()));
+        let mut session =
+            AgentSession::new(Some("local-user".to_string()), "Synced chat".to_string());
+        session.executions_total = 3;
+        let payload = serde_json::to_value(&session).unwrap();
+        let (status, imported) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions/import".to_string(),
+            None,
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(imported["id"], session.id.to_string());
+        assert_eq!(imported["executions_total"], 3);
+        // Re-import of the same id is a conflict, never an overwrite.
+        let (status, _) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions/import".to_string(),
+            None,
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn agent_session_import_forces_caller_ownership() {
+        let secret = "cortexenv-test-secret-that-is-at-least-32-bytes";
+        let alice = mint_jwt("alice", &["developer"], secret);
+        let bob = mint_jwt("bob", &[], secret);
+        let app =
+            router_with_auth_config(Arc::new(Runtime::default()), None, Some(secret.into()), 4);
+        // Alice imports a session claiming bob as owner; the server
+        // must rewrite ownership to alice.
+        let session = AgentSession::new(Some("bob".to_string()), "Forged owner".to_string());
+        let payload = serde_json::to_value(&session).unwrap();
+        let (status, imported) = session_request(
+            app.clone(),
+            "POST",
+            "/v1/agent/sessions/import".to_string(),
+            Some(&alice),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(imported["owner"], "jwt:alice");
+        // Bob cannot see it.
+        let (status, _) = session_request(
+            app.clone(),
+            "GET",
+            format!("/v1/agent/sessions/{}", session.id),
+            Some(&bob),
             None,
         )
         .await;
