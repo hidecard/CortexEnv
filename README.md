@@ -160,7 +160,7 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-Current results (Phase 27, Linux VM): **352 passed, 0 failed, 1 ignored** across the workspace (incl. `sandbox-runtime` 95 with the R/Julia + separate build/run-environment tests, `sandbox-api` 109 with the opt-in guest-output redaction test, `sandbox-cli` 5 local-lifecycle tests, `sandbox-js-helper` 9 with the TypeScript transpile tests, `sandbox-mcp` 16 unit + 1 integration, `sandbox-supervisor` 8, `sandbox-wasm-helper` 5). CI run 75 (commit `ccc7dfae`, 2026-12-11) is the first fully-green run: Ubuntu + Windows tests, Docker build/smoke, and the Trivy image scan (0 CRITICAL) all pass. The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, compile/startup/shutdown timeouts, agent behavior, and agent-session runs over HTTP, plus the Phase 16 project model (store persistence/membership/quota) and its HTTP endpoints (CRUD, member management, role enforcement, 404/429 paths, storage-limit uploads), the Phase 17 rate-limiter + non-zero-exit fixes, and the Phase 18 WebSocket `?token=<redacted> auth + project-membership audit events. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
+Current results (Phase 28, Linux VM): **361 passed, 0 failed, 1 ignored** across the workspace (incl. `sandbox-runtime` 95 with the R/Julia + separate build/run-environment tests, `sandbox-api` 111 with the opt-in guest-output redaction + session-import tests, `sandbox-cli` 12 local-lifecycle/cache/sync tests, `sandbox-js-helper` 9 with the TypeScript transpile tests, `sandbox-mcp` 16 unit + 1 integration, `sandbox-supervisor` 8, `sandbox-wasm-helper` 5). CI run 75 (commit `ccc7dfae`, 2026-12-11) is the first fully-green run: Ubuntu + Windows tests, Docker build/smoke, and the Trivy image scan (0 CRITICAL) all pass. The workspace tests cover API/security modes, request/resource validation, cgroup admission primitives, runtime deadlines/output limits, compile/startup/shutdown timeouts, agent behavior, and agent-session runs over HTTP, plus the Phase 16 project model (store persistence/membership/quota) and its HTTP endpoints (CRUD, member management, role enforcement, 404/429 paths, storage-limit uploads), the Phase 17 rate-limiter + non-zero-exit fixes, and the Phase 18 WebSocket `?token=<redacted> auth + project-membership audit events. On Linux, conditional supervisor tests check namespace IDs, zero child capabilities, read-only `/usr`, bounded private tmpfs, workspace writes, network/seccomp deny, exhaustion, crash survival, descendant cleanup, and host-loopback separation; they skip when the supervisor binary or rootless namespaces are unavailable. Documentation tests run for all crates.
 
 Other suites:
 
@@ -271,6 +271,14 @@ The CLI supports a custom timeout:
 cargo run -p sandbox-cli --bin cortexenv -- --file /tmp/empty.wasm.hex --timeout-ms 1000
 ```
 
+Other subcommands: `local start|stop|status|restart` (local engine
+lifecycle), `agent session-*` (stateful agent sessions),
+`cache add|list|verify|prune|path|export` (offline package/model
+cache, see `docs/offline-cache.md`), `sync push|pull` (copy agent
+sessions between a local data directory and a remote API), and
+`backup`/`restore`/`migrate`/`jobs`/`audit-verify` for durable data.
+Run `cortexenv --help` for the full list.
+
 ## API usage
 
 `sandbox-api` exposes both a router and the `cortexenv-server` binary. Start the server with `cargo run -p sandbox-api --bin cortexenv-server`; it binds to `127.0.0.1:8080` by default, or to the `CORTEXENV_BIND` environment variable. Ctrl-C triggers graceful shutdown. The available routes are:
@@ -358,6 +366,12 @@ cargo test --workspace
 ## Distributable binaries
 
 The CLI binary is named `cortexenv`. GitHub Actions builds a Windows executable and a Debian package whenever a version tag such as `v0.1.0` is pushed. The release workflow is [`.github/workflows/release.yml`](.github/workflows/release.yml) and publishes the artifacts to a GitHub Release for version tags.
+
+Local packaging for all six binaries (Linux `.deb` + tarball,
+Windows zip/NSIS, macOS tarball/Homebrew formula template) lives in
+[`packaging/`](packaging/README.md); the `.deb` and tarball are built
+and inspected in the dev VM, the Windows/macOS artifacts are
+templates until run on those platforms.
 
 ### Build the Windows `.exe`
 
