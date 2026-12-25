@@ -19,6 +19,7 @@ each row, so a default cannot drift silently.
 | Metrics | Operator+ only | `/metrics` requires an Operator role when auth is configured. |
 | Agent LLM | unconfigured | No model, no key, no endpoint is ever guessed. Session runs fail closed with 503 until `CORTEXENV_LLM_*` is set. |
 | Deletion approval | off (`CORTEXENV_REQUIRE_DELETE_APPROVAL=false`) | Destructive deletes are role-gated (Administrator); the approval gate is opt-in per deployment. |
+| Guest-output redaction | off (`CORTEXENV_REDACT_GUEST_OUTPUT=false`) | Guest stdout/stderr and artifact bytes are the user's own program output and stay byte-faithful by default. Operators can opt in (Phase 27) to secret-redact stdout/stderr and UTF-8 artifacts before return/persistence; binary artifacts are never altered. Server logs, audit details, and error messages are always redacted. |
 
 Tests pinning these: `sandbox-core` security-mode tests
 (hostile-code fails startup; restricted gates per request),

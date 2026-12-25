@@ -96,6 +96,28 @@ curl -i http://127.0.0.1:8080/health
 
 `GET /health` is public and is intended for local checks and container health probes.
 
+### Local engine lifecycle (Phase 27)
+
+Instead of keeping a terminal open, manage a detached local server
+with the CLI (it spawns the sibling `cortexenv-server` binary, or
+`--server-bin` / `CORTEXENV_SERVER_BIN`):
+
+```bash
+cargo run -p sandbox-cli --bin cortexenv -- local start --data-dir ./cortexenv-data
+cargo run -p sandbox-cli --bin cortexenv -- local status --data-dir ./cortexenv-data
+cargo run -p sandbox-cli --bin cortexenv -- local restart --data-dir ./cortexenv-data
+cargo run -p sandbox-cli --bin cortexenv -- local stop --data-dir ./cortexenv-data
+```
+
+`start` waits for `/health`, writes the pid + bind address to
+`<data-dir>/cortexenv-server.pid`, and appends server output to
+`<data-dir>/server.log`. Configuration (`CORTEXENV_API_KEY`,
+`CORTEXENV_SECURITY_MODE`, …) comes from your environment exactly as
+when running the server directly; only `CORTEXENV_BIND` and
+`CORTEXENV_DATA_DIR` are set for the child. `stop` sends SIGTERM so
+the graceful job drain runs. `status` exits non-zero when the server
+is not running, for scripting.
+
 ## 6. Submit synchronous executions
 
 A minimal WASM request uses hexadecimal module bytes:
