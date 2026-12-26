@@ -41,8 +41,14 @@ for doc in docs:
     kind = doc["kind"]
     if kind == "Deployment":
         spec = doc["spec"]
-        assert spec.get("replicas", 1) == 1, f"{path}: Deployment must run 1 replica (single-node store)"
-        assert spec.get("strategy", {}).get("type") == "Recreate", f"{path}: Deployment must use Recreate"
+        is_worker = doc["metadata"]["name"] == "cortexenv-worker"
+        if is_worker:
+            # Phase 29 worker pool: replicas scale (HPA), claim-file
+            # protocol prevents double execution.
+            assert spec.get("replicas", 1) >= 1, f"{path}: worker Deployment needs >= 1 replica"
+        else:
+            assert spec.get("replicas", 1) == 1, f"{path}: Deployment must run 1 replica (single-node store)"
+            assert spec.get("strategy", {}).get("type") == "Recreate", f"{path}: Deployment must use Recreate"
         pod = spec["template"]["spec"]
         sc = pod.get("securityContext", {})
         assert sc.get("runAsNonRoot") is True, f"{path}: pod must runAsNonRoot"
@@ -56,7 +62,11 @@ for doc in docs:
         assert csc.get("capabilities", {}).get("drop") == ["ALL"], f"{path}: capabilities must drop ALL"
         res = c.get("resources", {})
         assert res.get("requests") and res.get("limits"), f"{path}: container needs resource requests+limits"
-        assert "livenessProbe" in c and "readinessProbe" in c, f"{path}: container needs both probes"
+        if is_worker:
+            assert c.get("command") == ["/usr/local/bin/cortexenv"], f"{path}: worker must run the CLI binary"
+            assert "worker" in c.get("args", []), f"{path}: worker args must invoke the worker subcommand"
+        else:
+            assert "livenessProbe" in c and "readinessProbe" in c, f"{path}: container needs both probes"
         mounts = {m["mountPath"] for m in c.get("volumeMounts", [])}
         assert "/data" in mounts and "/tmp" in mounts, f"{path}: container must mount /data and /tmp"
     if kind == "Service":
@@ -69,6 +79,10 @@ for doc in docs:
         assert host, f"{path}: Ingress host missing"
     if kind == "NetworkPolicy":
         assert set(doc["spec"]["policyTypes"]) == {"Ingress", "Egress"}, f"{path}: NetworkPolicy must cover ingress+egress"
+    if kind == "HorizontalPodAutoscaler":
+        assert doc["spec"]["scaleTargetRef"]["name"] == "cortexenv-worker", f"{path}: HPA must target the worker Deployment"
+        assert doc["spec"]["minReplicas"] >= 1, f"{path}: HPA minReplicas >= 1"
+        assert doc["spec"]["maxReplicas"] > doc["spec"]["minReplicas"], f"{path}: HPA maxReplicas > minReplicas"
     if kind == "PersistentVolumeClaim":
         assert "ReadWriteOnce" in doc["spec"]["accessModes"], f"{path}: PVC must be ReadWriteOnce"
         assert doc["spec"]["resources"]["requests"].get("storage"), f"{path}: PVC needs a storage request"
@@ -109,7 +123,7 @@ check_docs /tmp/cortexenv-helm-custom.yaml
 python3 - <<'PYEOF'
 import yaml
 docs = list(yaml.safe_load_all(open("/tmp/cortexenv-helm-custom.yaml")))
-deploy = [d for d in docs if d["kind"] == "Deployment"][0]
+deploy = [d for d in docs if d["kind"] == "Deployment" and d["metadata"]["name"] == "cortexenv"][0]
 img = deploy["spec"]["template"]["spec"]["containers"][0]["image"]
 assert img == "cortexenv:0.1.0", f"custom image tag not applied: {img}"
 ing = [d for d in docs if d["kind"] == "Ingress"][0]
