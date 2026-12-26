@@ -1,0 +1,1 @@
+{"description":"CortexEnv desktop shell (Tauri 2): local engine lifecycle + web UI","devDependencies":{"@tauri-apps/cli":"^2"},"name":"cortexenv-desktop","private":true,"scripts":{"build":"tauri build","dev":"tauri dev","tauri":"tauri"},"type":"module","version":"0.1.0"}
