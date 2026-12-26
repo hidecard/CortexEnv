@@ -134,6 +134,7 @@ mod tests {
             limits: Default::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let plan = SandboxEngine::new().isolation_plan(&r.limits).unwrap();
         assert!(!plan.network_enabled);
