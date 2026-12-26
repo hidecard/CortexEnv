@@ -28,6 +28,14 @@ export type NetworkPolicy = "deny" | "loopback";
 
 export type ExecutionMode = "analyze" | "script";
 
+/**
+ * Execution profile preset (Phase 29). ml_cpu/ml_gpu fill in larger
+ * resource defaults for fields left at the standard default;
+ * ml_gpu additionally requires a GPU device on the host and fails
+ * closed when none is detected.
+ */
+export type ExecutionProfile = "standard" | "ml_cpu" | "ml_gpu";
+
 export type JobState =
   | "queued"
   | "starting"
@@ -119,6 +127,7 @@ export interface ExecutionRequestV1 {
   network: NetworkPolicy;
   artifacts: ArtifactRequest[];
   target: "local";
+  profile: ExecutionProfile;
 }
 
 export interface ExecutionResult {
@@ -171,6 +180,7 @@ export interface JobRequest {
   limits: ResourceLimits;
   network: NetworkPolicy | string;
   artifacts: ArtifactRequest[];
+  profile?: ExecutionProfile;
 }
 
 export interface JobRecord {
@@ -189,6 +199,8 @@ export interface JobRecord {
   started_at: string | null;
   finished_at: string | null;
   queue_wait_ms: number | null;
+  /** Region that accepted the job (Phase 29); null on older records. */
+  region?: string | null;
 }
 
 export interface ListResponse {

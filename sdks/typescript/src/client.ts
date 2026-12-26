@@ -57,6 +57,8 @@ export interface ExecuteOptions {
   code: string;
   runtime?: "python" | "javascript" | "wasm";
   mode?: "analyze" | "script";
+  /** Execution profile preset (Phase 29); default "standard". */
+  profile?: "standard" | "ml_cpu" | "ml_gpu";
   limits?: Partial<ResourceLimits>;
   /** Only honored by executeAsync(); the sync handler ignores it. */
   idempotencyKey?: string;
@@ -181,6 +183,7 @@ export function buildExecutionRequest(opts: ExecuteOptions): ExecutionRequestV1 
     network: "deny",
     artifacts,
     target: "local",
+    profile: opts.profile ?? "standard",
   };
 }
 
