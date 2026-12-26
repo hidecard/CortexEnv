@@ -423,6 +423,7 @@ where
                         limits: self.config.limits.clone(),
                         network: NetworkPolicy::Deny,
                         artifacts: Vec::new(),
+                        profile: Default::default(),
                     };
                     if let Err(error) = request.validate() {
                         break Err(error.into());
@@ -870,6 +871,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let result = tool.execute(request).await.unwrap();
         assert_eq!(result.exit_code, Some(0));
