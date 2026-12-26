@@ -35,6 +35,7 @@ __all__ = [
     "RUNTIMES",
     "NETWORK_POLICIES",
     "MODES",
+    "PROFILES",
     "JOB_STATES",
     "TERMINAL_STATES",
     "DESTRUCTIVE_ACTIONS",
@@ -74,6 +75,9 @@ RUNTIMES = frozenset({"wasm", "javascript", "python", "shell", "typescript", "r"
 # this SDK only accepts the two string forms (see README).
 NETWORK_POLICIES = frozenset({"deny", "loopback"})
 MODES = frozenset({"analyze", "script"})
+# Execution profile presets (Phase 29): ml_cpu/ml_gpu fill in larger
+# resource defaults; ml_gpu requires a GPU device on the host.
+PROFILES = frozenset({"standard", "ml_cpu", "ml_gpu"})
 
 JOB_STATES = frozenset(
     {
@@ -214,12 +218,15 @@ class ExecutionRequest:
     mode: str = "analyze"
     network: str = "deny"
     artifacts: tuple[ArtifactRequest, ...] = ()
+    profile: str = "standard"
 
     def validate(self) -> None:
         if self.runtime not in RUNTIMES:
             raise ValueError(f"runtime must be one of {sorted(RUNTIMES)}")
         if self.mode not in MODES:
             raise ValueError(f"mode must be one of {sorted(MODES)}")
+        if self.profile not in PROFILES:
+            raise ValueError(f"profile must be one of {sorted(PROFILES)}")
         if self.network not in NETWORK_POLICIES:
             raise ValueError(f"network must be one of {sorted(NETWORK_POLICIES)}")
         if not self.code or len(self.code.encode("utf-8")) > MAX_CODE_BYTES:
@@ -245,6 +252,7 @@ class ExecutionRequest:
             "network": self.network,
             "artifacts": [a.to_dict() for a in self.artifacts],
             "target": "local",
+            "profile": self.profile,
         }
 
 
@@ -257,6 +265,7 @@ def build_execution_request(
     network: str = "deny",
     artifacts: list[ArtifactRequest] | None = None,
     request_id: str | None = None,
+    profile: str = "standard",
 ) -> dict[str, Any]:
     """Build the JSON body for POST /v1/execute(|/async).
 
@@ -273,6 +282,7 @@ def build_execution_request(
         mode=mode,
         network=network,
         artifacts=tuple(artifacts or ()),
+        profile=profile,
     )
     return request.to_dict()
 

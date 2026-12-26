@@ -198,6 +198,7 @@ class CortexEnvClient:
         artifacts: list[ArtifactRequest] | None = None,
         request_id: str | None = None,
         timeout: float | None = None,
+        profile: str = "standard",
     ) -> ExecutionResult:
         """POST /v1/execute — run synchronously, return ``ExecutionResult``.
 
@@ -214,6 +215,7 @@ class CortexEnvClient:
             network=network,
             artifacts=artifacts,
             request_id=request_id,
+            profile=profile,
         )
         body, headers = self._json_body(payload)
         data = self._json("POST", "/v1/execute", body=body, headers=headers,
@@ -232,6 +234,7 @@ class CortexEnvClient:
         request_id: str | None = None,
         idempotency_key: str | None = None,
         timeout: float | None = None,
+        profile: str = "standard",
     ) -> str:
         """POST /v1/execute/async — queue a job, return its job id.
 
@@ -248,6 +251,7 @@ class CortexEnvClient:
             network=network,
             artifacts=artifacts,
             request_id=request_id,
+            profile=profile,
         )
         body, headers = self._json_body(payload)
         if idempotency_key:
