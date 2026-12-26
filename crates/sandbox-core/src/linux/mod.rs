@@ -274,6 +274,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let config = ChildSupervisorConfig {
             cgroup_root: Some(PathBuf::from("/definitely/missing/cortexenv-cgroup")),
@@ -296,6 +297,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let mut prepared = ChildSupervisor
             .prepare(
@@ -332,6 +334,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let mut prepared = ChildSupervisor
             .prepare(
@@ -368,6 +371,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: sandbox_common::NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let prepared = ChildSupervisor
             .prepare(
