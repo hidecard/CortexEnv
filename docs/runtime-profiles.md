@@ -114,3 +114,12 @@ The profile fields intentionally expose limitations such as `hostile_code_bounda
 ## Security-mode interaction
 
 `CORTEXENV_SECURITY_MODE=trusted` permits the current adapters for trusted development. `restricted` and `production` start the service but gate execution per request: only the registered adapters behind the child supervisor may run (Python, WASM, JavaScript, TypeScript, Shell, R, Julia, and the C/C++/Go/Rust build profiles), each with its named seccomp allowlist. `hostile-code` fails during runtime startup because the profiles currently report no complete hostile-code boundary.
+
+## Execution profile presets (Phase 29)
+
+Separate from the per-language capability profiles above, a
+request may carry `profile: standard | ml_cpu | ml_gpu`
+(`docs/gpu-ml-profiles.md`). `ml_cpu`/`ml_gpu` fill in larger
+resource defaults for fields left at the standard default
+(explicit limits win); `ml_gpu` additionally requires a GPU
+device on the host and fails closed without one.

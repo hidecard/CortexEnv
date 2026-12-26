@@ -59,6 +59,8 @@ apply -f deploy/kubernetes/`).
 | ServiceAccount `cortexenv` | **No Role/RoleBinding**: the server never calls the K8s API. |
 | NetworkPolicy (default-deny) | Ingress only from the Ingress controller; egress DNS only. |
 | PodDisruptionBudget (`minAvailable: 1`) | Blocks voluntary eviction of the only pod. |
+| Deployment `cortexenv-worker` (Phase 29) | Worker pool claiming jobs from the shared `/data` (atomic claim protocol). Set `CORTEXENV_EXTERNAL_WORKERS=true` on the API when workers own execution. |
+| HorizontalPodAutoscaler `cortexenv-worker` (Phase 29) | Scales workers 1–8 on CPU 70%; queue-depth scaling needs a custom-metrics adapter. |
 
 ## Security posture
 
@@ -71,15 +73,20 @@ from the supervisor's namespaces + seccomp, not from pod privilege.
 
 ## Limitations (honest)
 
-- **One replica.** The durable store is local disk on one PVC.
-  Scaling out needs the deferred multi-node item (shared storage +
-  distributed quota); the Deployment is `Recreate` for that reason.
-- **No autoscaling.** An HPA would add replicas the store cannot
-  support; autoscaling is a separate deferred item.
+- **One API replica.** The durable store is local disk on one PVC;
+  the API Deployment is `Recreate` for that reason. Execution
+  scales out through the Phase 29 worker pool instead
+  (`docs/worker-pool.md`): workers claim jobs from the shared
+  data directory, and the HPA scales worker replicas. True
+  multi-node workers need a ReadWriteMany volume — the shipped
+  PVC is RWO (single-node multi-attach only). Distributed quota
+  remains open (Redis item).
 - **No staging evidence.** These manifests were validated by
   `scripts/validate-k8s.sh` (YAML parse + structural checks +
   `helm lint` + `helm template`) in the dev VM. They have NOT been
   applied to a real cluster — first apply is still unproven, and
   the external-beta gate still needs staging-host verification.
-- **No multi-region.** Data residency is one cluster, one PVC.
-  Multi-region is a separate deferred item.
+- **Multi-region is per-deployment.** One cluster = one region
+  (`CORTEXENV_REGION` stamp + strict-residency sync refusal,
+  Phase 29, `docs/multi-region.md`); run one deployment per
+  region. No cross-region replication.

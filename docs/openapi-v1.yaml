@@ -17,6 +17,10 @@ security:
 paths:
   /health:
     get:
+      description: >-
+        Liveness probe; body is `ok`. The `x-cortexenv-region`
+        response header names the deployment region (Phase 29,
+        `CORTEXENV_REGION`) for data-residency checks.
       security: []
       operationId: health
       responses:
@@ -629,6 +633,17 @@ components:
           items: { $ref: '#/components/schemas/ArtifactRequest' }
           description: Workspace files to collect (at most 16, relative paths, type/subtype media types); collected only when the server has a durable store, otherwise the manifest stays empty.
         target: { type: string, enum: [local, remote], default: local }
+        profile:
+          type: string
+          enum: [standard, ml_cpu, ml_gpu]
+          default: standard
+          description: >-
+            Execution profile preset (Phase 29). ml_cpu/ml_gpu fill in
+            larger resource defaults for fields left at the standard
+            default (explicit limits win). ml_gpu additionally
+            requires a GPU device on the host and fails closed when
+            none is detected. Accepted on both the legacy
+            (`language`/`code`/`limits`) and v1 contract shapes.
     ResourceLimits:
       type: object
       required: [timeout_ms, cpu_quota_millis, memory_bytes, process_count, file_descriptors, output_bytes]
