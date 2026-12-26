@@ -1,0 +1,35 @@
+# HorizontalPodAutoscaler for the worker pool (Phase 29, TODO 391
+# autoscaling). Scales cortexenv-worker replicas on CPU utilization.
+#
+# CPU is the portable signal; queue-depth scaling needs a custom
+# metrics adapter exposing cortexenv_queue_depth from /metrics
+# (Prometheus adapter) — swap the metric below once that exists.
+# On a single host, `cortexenv worker-pool` does the same job by
+# queue depth directly (docs/worker-pool.md).
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: cortexenv-worker
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv-worker
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: cortexenv-worker
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleDown:
+      # Workers finish their current job before exiting on SIGTERM;
+      # a slow scale-down avoids churn under bursty queues.
+      stabilizationWindowSeconds: 300

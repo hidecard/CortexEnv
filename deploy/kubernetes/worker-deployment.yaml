@@ -1,0 +1,85 @@
+# CortexEnv worker pool (Phase 29, TODO 388 multi-node worker pool).
+#
+# Workers claim queued jobs from the shared data directory with an
+# atomic claim-file protocol (claims/<job-id>.claim, create-new), so
+# any number of worker pods can run without double-executing a job.
+# Set CORTEXENV_EXTERNAL_WORKERS=true on the API deployment when
+# workers own execution; mixed mode is also safe (the API dispatcher
+# claims through the same protocol) but wastes API CPU.
+#
+# Storage requirement: every worker and the API must see the same
+# /data. The shipped PVC is ReadWriteOnce, which only multi-attaches
+# on one node; true multi-node needs a ReadWriteMany volume (NFS /
+# cloud file storage) — see docs/worker-pool.md. Do not scale this
+# Deployment across nodes on an RWO volume.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cortexenv-worker
+  namespace: cortexenv
+  labels:
+    app.kubernetes.io/name: cortexenv-worker
+    app.kubernetes.io/part-of: cortexenv
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cortexenv-worker
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: cortexenv-worker
+        app.kubernetes.io/part-of: cortexenv
+    spec:
+      serviceAccountName: cortexenv
+      automountServiceAccountToken: false
+      securityContext:
+        runAsUser: 10001
+        runAsGroup: 10001
+        runAsNonRoot: true
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: cortexenv-worker
+          image: cortexenv:latest
+          imagePullPolicy: IfNotPresent
+          # Same image as the API; the CLI binary is the entrypoint.
+          command: ["/usr/local/bin/cortexenv"]
+          args: ["worker", "--data-dir", "/data", "--concurrency", "2"]
+          envFrom:
+            - configMapRef:
+                name: cortexenv-config
+          env:
+            # Worker id defaults to the pod hostname.
+            - name: CORTEXENV_WORKER_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: cortexenv-data
+        - name: tmp
+          emptyDir:
+            medium: Memory
+            sizeLimit: 128Mi
