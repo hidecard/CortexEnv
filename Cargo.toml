@@ -23,6 +23,9 @@ members = [
     "crates/sandbox-js-helper",
     "crates/sandbox-mcp",
 ]
+# Tauri desktop shell (Phase 30): needs platform webview libraries
+# the workspace CI/VM lacks; built separately via desktop/.
+exclude = ["desktop/src-tauri"]
 resolver = "2"
 
 [workspace.package]
