@@ -11,6 +11,7 @@
 //! artifacts/<sha256>           content-addressed artifact bytes
 //! artifacts/<sha256>.json      artifact metadata (owner, expiry)
 //! workers/heartbeat-<n>.json   worker heartbeat timestamps
+//! claims/<uuid>.claim          worker job claims (Phase 29)
 //! backups/pre-migration-<ts>/  full copy taken before a schema migration
 //! audit/audit.jsonl            append-only audit log (Phase 6)
 //! ```
@@ -116,6 +117,10 @@ pub struct JobRecord {
     /// Queue wait in milliseconds (enqueue to first start).
     #[serde(default)]
     pub queue_wait_ms: Option<u64>,
+    /// Region that accepted the job (Phase 29, `CORTEXENV_REGION`).
+    /// `None` for records written before Phase 29.
+    #[serde(default)]
+    pub region: Option<String>,
 }
 
 fn default_max_attempts() -> u32 {
@@ -148,6 +153,7 @@ impl JobRecord {
             started_at: None,
             finished_at: None,
             queue_wait_ms: None,
+            region: None,
         }
     }
 
@@ -277,6 +283,7 @@ impl JobStore {
         fs::create_dir_all(dir.join("idempotency")).map_err(|e| StoreError::Io(e.to_string()))?;
         fs::create_dir_all(dir.join("artifacts")).map_err(|e| StoreError::Io(e.to_string()))?;
         fs::create_dir_all(dir.join("workers")).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(dir.join("claims")).map_err(|e| StoreError::Io(e.to_string()))?;
         let store = Self {
             dir: Some(dir.to_path_buf()),
             jobs: DashMap::new(),
@@ -288,6 +295,28 @@ impl JobStore {
         store.migrate_if_needed()?;
         store.load_jobs()?;
         store.recover_orphans()?;
+        Ok(store)
+    }
+
+    /// Open a store as an external worker (Phase 29): loads records
+    /// but runs NO orphan recovery and NO migration — the API node
+    /// owns those, and a worker opening the store must never mark
+    /// another worker's Running job as interrupted.
+    pub fn open_worker(dir: &Path, max_completed: usize) -> Result<Self, StoreError> {
+        fs::create_dir_all(dir.join("jobs")).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(dir.join("idempotency")).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(dir.join("artifacts")).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(dir.join("workers")).map_err(|e| StoreError::Io(e.to_string()))?;
+        fs::create_dir_all(dir.join("claims")).map_err(|e| StoreError::Io(e.to_string()))?;
+        let store = Self {
+            dir: Some(dir.to_path_buf()),
+            jobs: DashMap::new(),
+            completed_order: Mutex::new(VecDeque::new()),
+            max_completed: max_completed.clamp(1, 100_000),
+            memory_artifacts: DashMap::new(),
+            memory_idempotency: DashMap::new(),
+        };
+        store.load_jobs()?;
         Ok(store)
     }
 
@@ -350,9 +379,73 @@ impl JobStore {
         Ok(true)
     }
 
-    /// Load one record by id.
+    /// Load one record by id. Durable stores read through to disk
+    /// (Phase 29) so transitions made by another process — an
+    /// external worker claiming and finishing the job — are visible
+    /// without restarting this process. The on-disk record wins;
+    /// a missing/unreadable file falls back to the cached copy.
     pub fn get(&self, id: &Uuid) -> Option<JobRecord> {
+        if let Some(path) = self.job_path(id) {
+            if let Some(record) = fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| serde_json::from_str::<JobRecord>(&text).ok())
+            {
+                self.jobs.insert(record.id, record.clone());
+                return Some(record);
+            }
+        }
         self.jobs.get(id).map(|entry| entry.value().clone())
+    }
+
+    /// Reload every job record from disk into the in-memory map
+    /// (Phase 29 multi-node workers). Disk wins over the cache;
+    /// records deleted by another process are left cached (they are
+    /// terminal and retention-owned). Returns records loaded.
+    /// No-op for in-memory stores.
+    pub fn refresh_from_disk(&self) -> usize {
+        let Some(dir) = self.jobs_dir() else {
+            return 0;
+        };
+        let mut loaded = 0;
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().is_some_and(|ext| ext == "json") {
+                    if let Some(record) = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| serde_json::from_str::<JobRecord>(&text).ok())
+                    {
+                        self.jobs.insert(record.id, record);
+                        loaded += 1;
+                    }
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Queued jobs oldest-first, after a disk refresh. External
+    /// workers poll this and claim through `crate::worker`.
+    pub fn queued_oldest_first(&self) -> Vec<JobRecord> {
+        self.refresh_from_disk();
+        let mut queued: Vec<JobRecord> = self
+            .jobs
+            .iter()
+            .map(|entry| entry.value().clone())
+            .filter(|record| record.state == JobState::Queued)
+            .collect();
+        queued.sort_by(|a, b| {
+            a.created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        queued
+    }
+
+    /// Number of queued jobs, after a disk refresh. Used for
+    /// queue-capacity backpressure in external-worker mode.
+    pub fn queued_count(&self) -> usize {
+        self.queued_oldest_first().len()
     }
 
     /// Load one record only when it belongs to the given owner.
@@ -372,6 +465,9 @@ impl JobStore {
         result: Option<ExecutionResult>,
         error: Option<String>,
     ) -> Result<JobRecord, StoreError> {
+        // Phase 29: another process may have moved this job; base
+        // the legality check on the on-disk record, not a stale cache.
+        let _ = self.get(id);
         let mut entry = self.jobs.get_mut(id).ok_or(StoreError::NotFound)?;
         let from = entry.state;
         if !transition_allowed(from, to) {
@@ -417,6 +513,13 @@ impl JobStore {
 
     /// Mark cancellation requested (does not change state by itself).
     pub fn request_cancel(&self, id: &Uuid) -> Result<JobRecord, StoreError> {
+        // Phase 29: never clobber a terminal record written by an
+        // external worker with a stale cached copy.
+        if let Some(current) = self.get(id) {
+            if current.is_terminal() {
+                return Ok(current);
+            }
+        }
         let mut entry = self.jobs.get_mut(id).ok_or(StoreError::NotFound)?;
         entry.cancel_requested = true;
         entry.updated_at = Utc::now();
@@ -448,6 +551,9 @@ impl JobStore {
         limit: usize,
         cursor: Option<&str>,
     ) -> (Vec<JobRecord>, Option<String>) {
+        // Phase 29: pick up jobs submitted/finished by other
+        // processes sharing this data directory.
+        self.refresh_from_disk();
         let limit = limit.clamp(1, 100);
         let mut records: Vec<JobRecord> = self
             .jobs
@@ -1089,6 +1195,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         }
     }
 
@@ -1333,6 +1440,39 @@ mod tests {
         let _ = fs::remove_dir_all(&backups_root);
         let _ = fs::remove_dir_all(&restored_dir);
         let _ = fs::remove_dir_all(&wiped);
+    }
+
+    #[test]
+    fn second_store_instance_sees_first_instances_jobs() {
+        // Phase 29 multi-node: API process and worker process each
+        // hold a JobStore over the same directory.
+        let dir = temp_data_dir();
+        let api = JobStore::open(&dir, 100).unwrap();
+        let worker = JobStore::open(&dir, 100).unwrap();
+        let rec = record("print(1)");
+        let id = rec.id;
+        assert!(api.insert_queued(rec).unwrap());
+        // Worker sees the queued job without reopening.
+        let queued = worker.queued_oldest_first();
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].id, id);
+        // Worker transitions; API reads the new state through disk.
+        worker
+            .transition(&id, JobState::Starting, None, None)
+            .unwrap();
+        worker
+            .transition(&id, JobState::Running, None, None)
+            .unwrap();
+        worker
+            .transition(&id, JobState::Completed, None, None)
+            .unwrap();
+        assert_eq!(api.get(&id).unwrap().state, JobState::Completed);
+        assert_eq!(api.queued_count(), 0);
+        // Cancel after completion does not clobber the terminal record.
+        let after = api.request_cancel(&id).unwrap();
+        assert_eq!(after.state, JobState::Completed);
+        assert!(!after.cancel_requested);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,6 +22,8 @@ pub mod projects;
 pub mod quota;
 /// Secret redaction for server logs, audit details, and errors (Phase 6).
 pub mod redact;
+/// Multi-node worker claim protocol (Phase 29).
+pub mod worker;
 
 use axum::{
     extract::{
@@ -166,6 +168,17 @@ pub struct AppState {
     principals: Arc<Vec<(String, Principal)>>,
     /// Principals already seen in this process (for first-login audit).
     seen_principals: Arc<dashmap::DashSet<String>>,
+    /// Region this deployment belongs to (Phase 29,
+    /// `CORTEXENV_REGION`, default `local`). Stamped on job records
+    /// and returned as `x-cortexenv-region` on `/health`.
+    pub region: Arc<String>,
+    /// When true, async jobs are executed by external worker
+    /// processes sharing the data directory, not by this process
+    /// (Phase 29, `CORTEXENV_EXTERNAL_WORKERS`).
+    pub external_workers: Arc<std::sync::atomic::AtomicBool>,
+    /// Async queue capacity, for backpressure in external-worker
+    /// mode (queued jobs counted in the store).
+    queue_capacity: usize,
 }
 
 impl AppState {
@@ -827,6 +840,16 @@ fn configured_data_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// Region name for this deployment (Phase 29). Operator-chosen
+/// string; defaults to `local`.
+pub fn configured_region() -> String {
+    std::env::var("CORTEXENV_REGION")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "local".into())
+}
+
 fn configured_job_queue_capacity() -> usize {
     std::env::var("CORTEXENV_JOB_QUEUE_CAPACITY")
         .ok()
@@ -1130,6 +1153,13 @@ fn router_with_options(
         )),
         principals,
         seen_principals: Arc::new(dashmap::DashSet::new()),
+        region: Arc::new(configured_region()),
+        external_workers: Arc::new(std::sync::atomic::AtomicBool::new(
+            std::env::var("CORTEXENV_EXTERNAL_WORKERS")
+                .map(|value| value.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
+        )),
+        queue_capacity: queue_capacity.clamp(1, 10_000),
     };
     let state = Arc::new(state);
     audit.append(
@@ -1154,7 +1184,12 @@ fn router_with_options(
     spawn_job_dispatcher(Arc::clone(&state), job_rx);
     if data_dir.is_some() {
         spawn_retention_sweeper(Arc::clone(&state));
-        requeue_queued_jobs(&state);
+        // External workers poll the store themselves; re-enqueueing
+        // into this process would double-dispatch (claims would
+        // still prevent double execution, but pointlessly).
+        if !state.external_workers.load(Ordering::Relaxed) {
+            requeue_queued_jobs(&state);
+        }
     }
     router_from_state(state)
 }
@@ -1321,10 +1356,35 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Claim-then-run wrapper (Phase 29): when a data directory is
+/// configured, the in-process dispatcher claims through the same
+/// atomic claim protocol as external workers, so mixed mode can
+/// never double-execute. Losing the claim means another worker
+/// owns the job.
+async fn run_job(state: Arc<AppState>, id: Uuid) {
+    let claim = state.jobs.dir().map(|dir| {
+        let worker_id = format!("api-{}", std::process::id());
+        let won = crate::worker::claim_or_steal_stale(
+            dir,
+            &id,
+            &worker_id,
+            crate::worker::DEFAULT_CLAIM_LEASE,
+        );
+        (dir.to_path_buf(), worker_id, won)
+    });
+    if let Some((_, _, false)) = &claim {
+        return;
+    }
+    run_job_claimed(state, id).await;
+    if let Some((dir, worker_id, true)) = &claim {
+        crate::worker::release_claim_if_owner(dir, &id, worker_id);
+    }
+}
+
 /// Execute one queued job: state transitions, artifact staging, transient
 /// retry (isolation/internal errors only, up to `max_attempts`), and
 /// cancellation via the inner task's abort handle.
-async fn run_job(state: Arc<AppState>, id: Uuid) {
+async fn run_job_claimed(state: Arc<AppState>, id: Uuid) {
     // OTel: exported when CORTEXENV_OTLP_ENDPOINT is set (see otel.rs).
     // The span covers queue-to-terminal lifecycle; `owner` is filled in
     // once the record is loaded below.
@@ -1516,15 +1576,26 @@ async fn run_job(state: Arc<AppState>, id: Uuid) {
                     .transition(&id, JobState::Queued, None, None)
                     .is_ok()
                 {
-                    let backoff = Duration::from_millis(100 * record.attempts.max(1) as u64);
-                    let retry_state = Arc::clone(&state);
-                    tokio::spawn(async move {
-                        tokio::time::sleep(backoff).await;
-                        retry_state.queue_depth.fetch_add(1, Ordering::Relaxed);
-                        if retry_state.job_tx.send(id).await.is_err() {
-                            retry_state.queue_depth.fetch_sub(1, Ordering::Relaxed);
-                        }
-                    });
+                    // Release our claim before anyone re-claims the
+                    // retried job (Phase 29).
+                    if let Some(dir) = state.jobs.dir() {
+                        crate::worker::release_claim_if_owner(
+                            dir,
+                            &id,
+                            &format!("api-{}", std::process::id()),
+                        );
+                    }
+                    if !state.external_workers.load(Ordering::Relaxed) {
+                        let backoff = Duration::from_millis(100 * record.attempts.max(1) as u64);
+                        let retry_state = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            tokio::time::sleep(backoff).await;
+                            retry_state.queue_depth.fetch_add(1, Ordering::Relaxed);
+                            if retry_state.job_tx.send(id).await.is_err() {
+                                retry_state.queue_depth.fetch_sub(1, Ordering::Relaxed);
+                            }
+                        });
+                    }
                 }
             } else {
                 state.metrics.record_failure();
@@ -1797,8 +1868,16 @@ fn jwt_principal(token: &str, secret: &str) -> Option<Result<Principal, String>>
     Some(data.claims.to_principal())
 }
 
-async fn health() -> &'static str {
-    "ok"
+async fn health(State(state): State<AppState>) -> Response {
+    // Body stays "ok" for existing probes; the region rides in a
+    // header so sync tooling can enforce data residency (Phase 29).
+    let mut response = "ok".into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&state.region) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static("x-cortexenv-region"), value);
+    }
+    response
 }
 
 async fn metrics(
@@ -2637,11 +2716,20 @@ async fn execute_async(
         Some(project) => state.check_daily_quota_for_project(principal.as_ref(), project)?,
         None => state.check_daily_quota(principal.as_ref())?,
     };
+    // External-worker backpressure (Phase 29): reject before
+    // inserting when the store already holds a full queue.
+    if state.external_workers.load(Ordering::Relaxed)
+        && state.jobs.queued_count() >= state.queue_capacity
+    {
+        state.metrics.record_queue_rejected();
+        return Err((StatusCode::SERVICE_UNAVAILABLE, "job queue is full".into()));
+    }
     let principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
     let id = request.id;
     let mut record =
         JobRecord::new_queued(id, owner.clone(), request.clone(), idempotency_key.clone());
     record.project_id = project.as_ref().map(|project| project.id);
+    record.region = Some(state.region.as_ref().clone());
     match state.jobs.insert_queued(record) {
         Ok(true) => {}
         Ok(false) => {
@@ -2664,6 +2752,23 @@ async fn execute_async(
     // The principal permit is held until the worker finishes the job.
     if let Some(permit) = principal_permit {
         state.held_permits.insert(id, permit);
+    }
+    // External-worker mode (Phase 29): workers poll the store, so
+    // there is no channel send; backpressure counts queued jobs in
+    // the store against the same capacity.
+    if state.external_workers.load(Ordering::Relaxed) {
+        state.record_audit(
+            &audit_actor(principal.as_ref()),
+            principal.as_ref().and_then(|p| p.org.as_deref()),
+            audit_kinds::EXECUTION_SUBMITTED,
+            Some(id),
+            None,
+            Some(format!(
+                "language={} external_workers=true",
+                request.language
+            )),
+        );
+        return Ok((StatusCode::ACCEPTED, Json(id)));
     }
     // Bounded queue: a full queue fails fast with 503 instead of growing
     // without bound.
@@ -3755,6 +3860,9 @@ mod tests {
             redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
+            region: Arc::new("local".into()),
+            external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_capacity: 128,
         };
         let _permit = acquire_execution_slot(&state).unwrap();
         let error = acquire_execution_slot(&state).unwrap_err();
@@ -3802,6 +3910,9 @@ mod tests {
             redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
+            region: Arc::new("local".into()),
+            external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_capacity: 128,
         };
         let first = execute(
             State(state.clone()),
@@ -3882,6 +3993,7 @@ mod tests {
                 limits: Default::default(),
                 network: Default::default(),
                 artifacts: Vec::new(),
+                profile: Default::default(),
             },
             None,
         );
@@ -3907,6 +4019,7 @@ mod tests {
                     limits: Default::default(),
                     network: Default::default(),
                     artifacts: Vec::new(),
+                    profile: Default::default(),
                 },
                 None,
             );
@@ -3941,6 +4054,7 @@ mod tests {
                     limits: Default::default(),
                     network: Default::default(),
                     artifacts: Vec::new(),
+                    profile: Default::default(),
                 },
                 None,
             ))
@@ -3961,6 +4075,7 @@ mod tests {
                 limits: Default::default(),
                 network: Default::default(),
                 artifacts: Vec::new(),
+                profile: Default::default(),
             },
             None,
         );
@@ -3984,6 +4099,7 @@ mod tests {
             limits: Default::default(),
             network: Default::default(),
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let response = app
             .oneshot(
@@ -4911,6 +5027,9 @@ mod tests {
             redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
+            region: Arc::new("local".into()),
+            external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_capacity: 128,
         }
     }
 
@@ -5335,6 +5454,7 @@ mod tests {
                 },
                 network: sandbox_common::NetworkPolicy::Deny,
                 artifacts: Vec::new(),
+                profile: Default::default(),
             };
             Request::builder()
                 .method("POST")
@@ -5677,6 +5797,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_reports_region_header() {
+        // Phase 29: /health body stays "ok"; region rides in a header.
+        let app = router(Arc::new(Runtime::default()));
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let region = response
+            .headers()
+            .get("x-cortexenv-region")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("");
+        assert!(!region.is_empty(), "region header must be present");
+    }
+
+    #[tokio::test]
+    async fn external_worker_mode_queues_for_claim_and_sees_completion() {
+        // Phase 29: with external workers on, this process does not
+        // execute the job; a second store instance (the worker)
+        // claims and completes it, and the API reads the result
+        // through disk.
+        let dir = std::env::temp_dir().join(format!("cortexenv-ext-{}", Uuid::new_v4()));
+        let (app, state) = server_with_data_dir(Arc::new(Runtime::default()), None, None, 4, &dir);
+        state.external_workers.store(true, Ordering::Relaxed);
+        let (status, id) = submit_async(app.clone(), python_body("print('ext')"), None).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+        let id = id.expect("job id");
+        // Give a (buggy) in-process dispatcher a chance to run it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let record = state.jobs.get(&id).expect("job record");
+        assert_eq!(record.state, JobState::Queued, "API must not execute it");
+        assert!(record.region.is_some(), "region stamp must be set");
+
+        // Simulate the external worker process.
+        let worker_store = JobStore::open_worker(&dir, 100).unwrap();
+        assert!(crate::worker::try_claim(&dir, &id, "worker-test"));
+        worker_store
+            .transition(&id, JobState::Starting, None, None)
+            .unwrap();
+        worker_store
+            .transition(&id, JobState::Running, None, None)
+            .unwrap();
+        worker_store
+            .transition(
+                &id,
+                JobState::Completed,
+                Some(ExecutionResult {
+                    id,
+                    exit_code: Some(0),
+                    stdout: "ext\n".into(),
+                    stderr: String::new(),
+                    timed_out: false,
+                    duration_ms: 1,
+                    completed_at: chrono::Utc::now(),
+                    artifacts: Vec::new(),
+                }),
+                None,
+            )
+            .unwrap();
+        crate::worker::release_claim(&dir, &id);
+
+        let value = wait_for_status(app.clone(), id, "completed", 20).await;
+        assert_eq!(value["status"], "completed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn guest_output_redaction_is_opt_in() {
         // Phase 27 (TODO 238): guest stdout/stderr stay byte-faithful by
         // default; with CORTEXENV_REDACT_GUEST_OUTPUT on, secrets in
@@ -5918,6 +6111,9 @@ mod tests {
             redact_guest_output: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             principals: Arc::new(Vec::new()),
             seen_principals: Arc::new(dashmap::DashSet::new()),
+            region: Arc::new("local".into()),
+            external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queue_capacity: 128,
         };
         let result = execute_async(
             State(state),

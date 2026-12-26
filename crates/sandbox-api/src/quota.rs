@@ -455,6 +455,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         JobRecord::new_queued(Uuid::new_v4(), Some(owner.to_string()), request, None)
     }
