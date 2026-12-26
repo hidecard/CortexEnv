@@ -1,0 +1,25 @@
+[package]
+name = "cortexenv-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "CortexEnv desktop shell (Tauri): local engine lifecycle + web UI"
+
+# Deliberately outside the root workspace: the native shell needs
+# platform webview libraries (webkit2gtk on Linux, WebView2 on
+# Windows, WKWebView on macOS) that CI and the sandbox VM do not
+# provide, so `cargo test --workspace` must not try to build it.
+# The root Cargo.toml lists this crate under workspace.exclude.
+[workspace]
+
+[lib]
+name = "cortexenv_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
