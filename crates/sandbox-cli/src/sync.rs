@@ -14,7 +14,10 @@
 //!
 //! Sync is session-scoped by design: jobs, artifacts, and projects
 //! stay on the node that produced them (durable backup/restore covers
-//! whole-directory moves). Credentials come from `--api-key` /
+//! whole-directory moves). With `CORTEXENV_RESIDENCY=strict`
+//! (Phase 29), sync refuses to copy when the remote region
+//! (`x-cortexenv-region` on `/health`) differs from the local
+//! `CORTEXENV_REGION`. Credentials come from `--api-key` /
 //! `CORTEXENV_API_KEY` (sent as `X-API-Key`) or `--token` /
 //! `CORTEXENV_TOKEN` (sent as a Bearer token); neither is logged.
 
@@ -55,6 +58,60 @@ fn base_url(options: &SyncOptions) -> String {
     options.url.trim_end_matches('/').to_string()
 }
 
+/// Local region name (`CORTEXENV_REGION`, default `local`).
+pub fn local_region() -> String {
+    std::env::var("CORTEXENV_REGION")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "local".into())
+}
+
+/// Whether strict data residency is enforced.
+pub fn residency_strict() -> bool {
+    std::env::var("CORTEXENV_RESIDENCY")
+        .map(|value| value.eq_ignore_ascii_case("strict"))
+        .unwrap_or(false)
+}
+
+/// Residency decision (Phase 29): strict mode requires the remote
+/// to report the same region as local; a missing region header
+/// fails closed under strict mode.
+pub fn residency_check(local: &str, remote: Option<&str>, strict: bool) -> Result<()> {
+    if !strict {
+        return Ok(());
+    }
+    match remote {
+        Some(remote) if remote == local => Ok(()),
+        Some(remote) => bail!(
+            "data residency: remote region '{remote}' differs from local region '{local}'              (CORTEXENV_RESIDENCY=strict); refusing to sync"
+        ),
+        None => bail!(
+            "data residency: remote did not report a region              (CORTEXENV_RESIDENCY=strict); refusing to sync"
+        ),
+    }
+}
+
+/// Enforce residency against the remote `/health` region header
+/// before copying anything.
+async fn enforce_residency(options: &SyncOptions, client: &reqwest::Client) -> Result<()> {
+    if !residency_strict() {
+        return Ok(());
+    }
+    let url = format!("{}/health", base_url(options));
+    let response = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("could not reach {url}"))?;
+    let remote = response
+        .headers()
+        .get("x-cortexenv-region")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    residency_check(&local_region(), remote.as_deref(), true)
+}
+
 fn authorize(options: &SyncOptions, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
     let mut request = request;
     if let Some(api_key) = &options.api_key {
@@ -92,6 +149,7 @@ pub async fn push(options: &SyncOptions) -> Result<SyncReport> {
         .map_err(|error| anyhow::anyhow!("could not open local session store: {error}"))?;
     let local = store.list_for_owner(None);
     let client = client()?;
+    enforce_residency(options, &client).await?;
     let remote_ids: BTreeSet<_> = remote_sessions(options, &client)
         .await?
         .into_iter()
@@ -130,6 +188,7 @@ pub async fn pull(options: &SyncOptions, force: bool) -> Result<SyncReport> {
     let store = FileSessionStore::open(&options.data_dir)
         .map_err(|error| anyhow::anyhow!("could not open local session store: {error}"))?;
     let client = client()?;
+    enforce_residency(options, &client).await?;
     let remote = remote_sessions(options, &client).await?;
     let mut report = SyncReport::default();
     for session in remote {
@@ -284,6 +343,15 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&source);
         let _ = std::fs::remove_dir_all(&target);
+    }
+
+    #[test]
+    fn residency_check_enforces_strict_region_match() {
+        assert!(residency_check("ap-1", Some("ap-1"), true).is_ok());
+        assert!(residency_check("ap-1", Some("eu-1"), true).is_err());
+        assert!(residency_check("ap-1", None, true).is_err());
+        assert!(residency_check("ap-1", Some("eu-1"), false).is_ok());
+        assert!(residency_check("ap-1", None, false).is_ok());
     }
 
     #[tokio::test]

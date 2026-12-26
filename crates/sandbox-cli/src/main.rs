@@ -3,6 +3,7 @@
 mod cache;
 mod local;
 mod sync;
+mod worker;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sandbox_agent::{
@@ -107,6 +108,51 @@ enum Commands {
     Sync {
         #[command(subcommand)]
         command: SyncCommands,
+    },
+    /// Multi-node worker (Phase 29): claim and execute queued jobs
+    /// from a shared data directory. Run any number concurrently;
+    /// exactly one worker wins each job.
+    Worker {
+        /// Shared data directory.
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        /// Worker id (default: CORTEXENV_WORKER_ID or hostname-pid).
+        #[arg(long)]
+        id: Option<String>,
+        /// Drain currently queued jobs, then exit.
+        #[arg(long, default_value_t = false)]
+        once: bool,
+        /// Idle poll interval in milliseconds.
+        #[arg(long, default_value_t = 250)]
+        poll_ms: u64,
+        /// Jobs executed concurrently by this worker.
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
+    },
+    /// Autoscaling worker pool (Phase 29): scale worker child
+    /// processes by queued-job depth between --min and --max.
+    WorkerPool {
+        /// Shared data directory.
+        #[arg(long, default_value = "cortexenv-data")]
+        data_dir: PathBuf,
+        /// Minimum worker processes.
+        #[arg(long, default_value_t = 1)]
+        min: usize,
+        /// Maximum worker processes.
+        #[arg(long, default_value_t = 4)]
+        max: usize,
+        /// Queued jobs that justify one more worker.
+        #[arg(long, default_value_t = 2)]
+        jobs_per_worker: usize,
+        /// Reconcile interval in milliseconds.
+        #[arg(long, default_value_t = 500)]
+        poll_ms: u64,
+        /// Consecutive low ticks before scaling down.
+        #[arg(long, default_value_t = 10)]
+        scale_down_ticks: u32,
+        /// Concurrency passed to each worker child.
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
     },
 }
 
@@ -374,6 +420,42 @@ async fn main() -> Result<()> {
         Some(Commands::Local { command }) => local_command(command),
         Some(Commands::Cache { command }) => cache_command(command),
         Some(Commands::Sync { command }) => sync_command(command).await,
+        Some(Commands::Worker {
+            data_dir,
+            id,
+            once,
+            poll_ms,
+            concurrency,
+        }) => {
+            worker::run_worker(worker::WorkerOptions {
+                data_dir,
+                id: id.unwrap_or_else(worker::default_worker_id),
+                once,
+                poll_ms,
+                concurrency,
+            })
+            .await
+        }
+        Some(Commands::WorkerPool {
+            data_dir,
+            min,
+            max,
+            jobs_per_worker,
+            poll_ms,
+            scale_down_ticks,
+            concurrency,
+        }) => {
+            worker::run_pool(worker::PoolOptions {
+                data_dir,
+                min,
+                max,
+                jobs_per_worker,
+                poll_ms,
+                scale_down_ticks,
+                concurrency,
+            })
+            .await
+        }
         None => {
             let file = args.file.context("a WASM file is required (see --help)")?;
             run_wasm(file, args.timeout_ms).await
@@ -491,6 +573,7 @@ async fn run_wasm(file: PathBuf, timeout_ms: u64) -> Result<()> {
         },
         network: NetworkPolicy::Deny,
         artifacts: Vec::new(),
+        profile: Default::default(),
     };
     let result = Runtime::default().execute(request).await?;
     println!("{}", serde_json::to_string_pretty(&result)?);
