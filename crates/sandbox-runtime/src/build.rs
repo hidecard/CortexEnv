@@ -507,6 +507,7 @@ mod tests {
             },
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         }
     }
 

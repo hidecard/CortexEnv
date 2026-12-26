@@ -457,6 +457,7 @@ mod tests {
             },
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         }
     }
 
@@ -643,6 +644,7 @@ mod tests {
             limits,
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         match execute_javascript_supervised(&request, &supervisor, &helper).await {
             Ok(result) => Some(Ok(result)),

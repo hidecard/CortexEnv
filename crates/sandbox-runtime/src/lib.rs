@@ -3,7 +3,9 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-use sandbox_common::{ExecutionRequest, ExecutionResult, Language, ResourceLimits, SandboxError};
+use sandbox_common::{
+    ExecutionProfile, ExecutionRequest, ExecutionResult, Language, ResourceLimits, SandboxError,
+};
 use sandbox_core::{log_execution_start, security::SecurityMode, SandboxEngine};
 use std::{
     sync::{
@@ -31,6 +33,42 @@ pub use python_env::PythonEnvTemplate;
 /// Runtime dispatcher.
 pub struct Runtime {
     engine: SandboxEngine,
+}
+
+/// Detect a usable GPU device for the `ml_gpu` profile (Phase 29).
+/// `CORTEXENV_GPU_DEVICE`, when set, is authoritative: only that
+/// path counts and it must exist. Otherwise `/dev/nvidia0` or an
+/// `nvidia-smi` on PATH counts. Returns the device description.
+pub fn detect_gpu_device() -> Option<String> {
+    if let Ok(device) = std::env::var("CORTEXENV_GPU_DEVICE") {
+        let device = device.trim().to_string();
+        if !device.is_empty() {
+            return std::path::Path::new(&device).exists().then_some(device);
+        }
+    }
+    if std::path::Path::new("/dev/nvidia0").exists() {
+        return Some("/dev/nvidia0".into());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join("nvidia-smi");
+        if candidate.is_file() {
+            return Some(candidate.display().to_string());
+        }
+    }
+    None
+}
+
+/// Fail closed when a profile needs a GPU and none is present.
+/// Never silently falls back to CPU (docs/gpu-ml-profiles.md).
+fn ensure_profile_device(profile: ExecutionProfile) -> Result<(), SandboxError> {
+    if profile.requires_gpu() && detect_gpu_device().is_none() {
+        return Err(SandboxError::UnsupportedFeature(
+            "ml_gpu profile requires a GPU device; none detected              (set CORTEXENV_GPU_DEVICE to the device node, e.g. /dev/nvidia0)"
+                .into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Input encoding accepted by a runtime adapter.
@@ -389,9 +427,14 @@ impl Runtime {
     /// ignore the directory and return an empty artifact manifest.
     pub async fn execute_with_artifact_dir(
         &self,
-        request: ExecutionRequest,
+        mut request: ExecutionRequest,
         artifact_dir: Option<&std::path::Path>,
     ) -> Result<ExecutionResult, SandboxError> {
+        // Phase 29 profiles: fill ML resource defaults the caller
+        // left unset, and fail closed for ml_gpu without a device —
+        // before any guest code runs.
+        request.profile.apply_defaults(&mut request.limits);
+        ensure_profile_device(request.profile)?;
         self.engine.validate(&request)?;
         // In `restricted` mode only supervised runtimes may run: Python
         // and Shell behind the native child supervisor, WASM via the
@@ -497,6 +540,49 @@ impl Runtime {
 mod tests {
     use super::*;
     use sandbox_common::{Language, NetworkPolicy, ResourceLimits};
+
+    fn profile_request(profile: ExecutionProfile, code: &str) -> ExecutionRequest {
+        ExecutionRequest {
+            id: uuid::Uuid::new_v4(),
+            language: Language::Python,
+            code: code.into(),
+            limits: ResourceLimits::default(),
+            network: NetworkPolicy::Deny,
+            artifacts: Vec::new(),
+            profile,
+        }
+    }
+
+    #[tokio::test]
+    async fn ml_cpu_profile_executes_python() {
+        let runtime = Runtime::new().unwrap();
+        let result = runtime
+            .execute(profile_request(
+                ExecutionProfile::MlCpu,
+                "import statistics; print(statistics.mean(range(1000)))",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0), "stderr: {}", result.stderr);
+        assert_eq!(result.stdout.trim(), "499.5");
+    }
+
+    #[tokio::test]
+    async fn ml_gpu_profile_fails_closed_without_a_device() {
+        // Authoritative override pointing at a missing device makes
+        // this deterministic on hosts with or without a real GPU.
+        std::env::set_var("CORTEXENV_GPU_DEVICE", "/nonexistent/cortexenv-gpu0");
+        let runtime = Runtime::new().unwrap();
+        let outcome = runtime
+            .execute(profile_request(ExecutionProfile::MlGpu, "print(1)"))
+            .await;
+        std::env::remove_var("CORTEXENV_GPU_DEVICE");
+        let error = outcome.expect_err("ml_gpu without a device must fail closed");
+        assert!(
+            error.to_string().contains("ml_gpu"),
+            "error must name the profile: {error}"
+        );
+    }
 
     #[test]
     fn discovers_all_registered_runtime_profiles() {
@@ -684,6 +770,7 @@ mod tests {
                 },
                 network: NetworkPolicy::Deny,
                 artifacts: Vec::new(),
+                profile: Default::default(),
             })
             .await
             .unwrap();
@@ -739,6 +826,7 @@ mod tests {
             },
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         }
     }
 
@@ -860,6 +948,7 @@ mod tests {
                 limits: ResourceLimits::default(),
                 network: NetworkPolicy::Deny,
                 artifacts: Vec::new(),
+                profile: Default::default(),
             })
             .await;
         restore_supervisor_env(saved);
@@ -908,6 +997,7 @@ mod tests {
                 limits: ResourceLimits::default(),
                 network: NetworkPolicy::Deny,
                 artifacts: Vec::new(),
+                profile: Default::default(),
             })
             .await;
         restore_supervisor_env(saved);
@@ -957,6 +1047,7 @@ mod tests {
                 limits: ResourceLimits::default(),
                 network: NetworkPolicy::Deny,
                 artifacts: Vec::new(),
+                profile: Default::default(),
             })
             .await;
         restore_supervisor_env(saved);

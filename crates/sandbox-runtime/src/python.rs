@@ -275,6 +275,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         }
     }
 
