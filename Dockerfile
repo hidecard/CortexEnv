@@ -21,6 +21,7 @@ COPY src src
 COPY crates crates
 
 RUN cargo build -p sandbox-api --bin cortexenv-server --release \
+    && cargo build -p sandbox-cli --bin cortexenv --release \
     && cargo build -p sandbox-supervisor --release \
     && cargo build -p sandbox-wasm-helper --release \
     && cargo build -p sandbox-js-helper --release \
@@ -33,6 +34,10 @@ RUN apt-get update \
     && useradd --system --create-home --uid 10001 cortexenv
 
 COPY --from=builder /app/target/release/cortexenv-server /usr/local/bin/cortexenv-server
+# The CLI ships in the image so worker pods can run
+# `cortexenv worker --data-dir /data` (Phase 29 multi-node pool)
+# from the same image as the API server.
+COPY --from=builder /app/target/release/cortexenv /usr/local/bin/cortexenv
 COPY --from=builder /app/target/release/cortexenv-supervisor /usr/local/bin/cortexenv-supervisor
 # The supervised runtimes resolve their helper binaries next to the
 # supervisor (or via CORTEXENV_WASM_HELPER / CORTEXENV_JS_HELPER); the
