@@ -1,0 +1,1 @@
+{"$schema":"../gen/schemas/desktop-schema.json","description":"Default capability for the CortexEnv desktop window: core window APIs only. Engine lifecycle goes through the app's own commands (engine_start/engine_stop/engine_status), not shell permissions.","identifier":"default","permissions":["core:default"],"windows":["main"]}
