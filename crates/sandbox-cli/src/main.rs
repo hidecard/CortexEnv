@@ -128,6 +128,10 @@ enum Commands {
         /// Jobs executed concurrently by this worker.
         #[arg(long, default_value_t = 1)]
         concurrency: usize,
+        /// Redis queue URL (Phase 30): claim via Redis instead of
+        /// claim files (default: CORTEXENV_REDIS_URL).
+        #[arg(long)]
+        redis_url: Option<String>,
     },
     /// Autoscaling worker pool (Phase 29): scale worker child
     /// processes by queued-job depth between --min and --max.
@@ -153,6 +157,10 @@ enum Commands {
         /// Concurrency passed to each worker child.
         #[arg(long, default_value_t = 1)]
         concurrency: usize,
+        /// Redis queue URL (Phase 30): depth + child claims via
+        /// Redis (default: CORTEXENV_REDIS_URL).
+        #[arg(long)]
+        redis_url: Option<String>,
     },
 }
 
@@ -426,6 +434,7 @@ async fn main() -> Result<()> {
             once,
             poll_ms,
             concurrency,
+            redis_url,
         }) => {
             worker::run_worker(worker::WorkerOptions {
                 data_dir,
@@ -433,6 +442,7 @@ async fn main() -> Result<()> {
                 once,
                 poll_ms,
                 concurrency,
+                redis_url: redis_url.or_else(sandbox_api::redis_queue::redis_url_from_env),
             })
             .await
         }
@@ -444,6 +454,7 @@ async fn main() -> Result<()> {
             poll_ms,
             scale_down_ticks,
             concurrency,
+            redis_url,
         }) => {
             worker::run_pool(worker::PoolOptions {
                 data_dir,
@@ -453,6 +464,7 @@ async fn main() -> Result<()> {
                 poll_ms,
                 scale_down_ticks,
                 concurrency,
+                redis_url: redis_url.or_else(sandbox_api::redis_queue::redis_url_from_env),
             })
             .await
         }

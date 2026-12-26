@@ -12,6 +12,7 @@
 
 use anyhow::{Context, Result};
 use sandbox_api::durable::JobStore;
+use sandbox_api::redis_queue::RedisQueue;
 use sandbox_api::worker as claim;
 use sandbox_common::{contract::JobState, SandboxError};
 use sandbox_runtime::Runtime;
@@ -19,7 +20,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -37,6 +38,9 @@ pub struct WorkerOptions {
     pub poll_ms: u64,
     /// Jobs executed concurrently by this worker.
     pub concurrency: usize,
+    /// Redis queue URL (Phase 30): claim via Redis instead of
+    /// claim files. `None` keeps the Phase 29 file protocol.
+    pub redis_url: Option<String>,
 }
 
 /// Default worker id: `CORTEXENV_WORKER_ID`, else hostname-pid.
@@ -64,14 +68,28 @@ async fn execute_claimed(
     runtime: Arc<Runtime>,
     record: sandbox_api::durable::JobRecord,
     worker_id: String,
+    redis: Option<Arc<Mutex<RedisQueue>>>,
 ) {
     let id = record.id;
     let data_dir = store.dir().map(|dir| dir.to_path_buf());
-    let release = |store: &JobStore| {
-        if let Some(dir) = store.dir() {
+    // Settle the claim: file protocol releases the claim file;
+    // Redis completes (terminal) or requeues (transient retry).
+    let settle = |store: &JobStore, requeue: bool| {
+        if let Some(queue) = &redis {
+            let mut queue = queue.lock().unwrap();
+            let result = if requeue {
+                queue.requeue(&id, &worker_id)
+            } else {
+                queue.complete(&id, &worker_id)
+            };
+            if let Err(error) = result {
+                eprintln!("worker {worker_id}: redis settle for job {id} failed: {error}");
+            }
+        } else if let Some(dir) = store.dir() {
             claim::release_claim_if_owner(dir, &id, &worker_id);
         }
     };
+    let release = |store: &JobStore| settle(store, false);
     // Re-read: cancellation may have landed after the claim.
     let Some(current) = store.get(&id) else {
         release(&store);
@@ -102,6 +120,7 @@ async fn execute_claimed(
         return;
     }
     let staging = std::env::temp_dir().join(format!("cortexenv-staging-{id}"));
+    let mut requeued = false;
     let outcome = runtime
         .execute_with_artifact_dir(current.request.clone(), Some(&staging))
         .await;
@@ -156,8 +175,10 @@ async fn execute_claimed(
             let transient = matches!(error, SandboxError::Isolation | SandboxError::Internal);
             let attempts = store.get(&id).map(|record| record.attempts).unwrap_or(0);
             if transient && attempts < current.max_attempts {
-                // Re-queue for another attempt; release the claim so
-                // any worker (including this one) can re-claim.
+                // Re-queue for another attempt; settle(requeue)
+                // returns the job to the Redis queue or releases
+                // the claim file so any worker can re-claim.
+                requeued = true;
                 let _ = store.transition(&id, JobState::Queued, None, None);
             } else {
                 let _ = store.transition(
@@ -171,7 +192,7 @@ async fn execute_claimed(
     }
     let _ = std::fs::remove_dir_all(&staging);
     let _ = data_dir;
-    release(&store);
+    settle(&store, requeued);
 }
 
 /// Run the worker loop until `--once` drains the queue or a
@@ -196,30 +217,102 @@ pub async fn run_worker(options: WorkerOptions) -> Result<()> {
         options.data_dir.display(),
         options.concurrency.max(1)
     );
+    // Redis claim path (Phase 30): one shared connection behind a
+    // mutex; blocking claims run on the blocking pool.
+    let redis: Option<Arc<Mutex<RedisQueue>>> = match &options.redis_url {
+        Some(url) => {
+            let queue = RedisQueue::connect(url)
+                .map_err(|error| anyhow::anyhow!("could not connect to redis queue: {error}"))?;
+            println!("worker {} claiming via redis queue", options.id);
+            Some(Arc::new(Mutex::new(queue)))
+        }
+        None => None,
+    };
+    let mut last_reap = std::time::Instant::now();
     let mut in_flight: Vec<tokio::task::JoinHandle<()>> = Vec::new();
     loop {
         in_flight.retain(|handle| !handle.is_finished());
         store.record_heartbeat(&options.id);
         let mut claimed_any = false;
         if !stopping.load(Ordering::Relaxed) {
-            for record in store.queued_oldest_first() {
-                if in_flight.len() >= options.concurrency.max(1) {
-                    break;
+            if let Some(queue) = &redis {
+                // Reap expired claims about every 30 s.
+                if last_reap.elapsed() >= Duration::from_secs(30) {
+                    last_reap = std::time::Instant::now();
+                    let queue = Arc::clone(queue);
+                    let _ = tokio::task::spawn_blocking(move || queue.lock().unwrap().reap_stale())
+                        .await;
                 }
-                let won = claim::claim_or_steal_stale(
-                    &options.data_dir,
-                    &record.id,
-                    &options.id,
-                    claim::DEFAULT_CLAIM_LEASE,
-                );
-                if won {
-                    claimed_any = true;
-                    in_flight.push(tokio::spawn(execute_claimed(
-                        Arc::clone(&store),
-                        Arc::clone(&runtime),
-                        record,
-                        options.id.clone(),
-                    )));
+                while in_flight.len() < options.concurrency.max(1) {
+                    let worker_id = options.id.clone();
+                    let wait = if options.once {
+                        Duration::ZERO
+                    } else {
+                        Duration::from_secs(1)
+                    };
+                    let claim_queue = Arc::clone(queue);
+                    let claimed = tokio::task::spawn_blocking(move || {
+                        claim_queue.lock().unwrap().claim_next(
+                            &worker_id,
+                            claim::DEFAULT_CLAIM_LEASE,
+                            wait,
+                        )
+                    })
+                    .await;
+                    match claimed {
+                        Ok(Ok(Some(job_id))) => {
+                            claimed_any = true;
+                            match store.get(&job_id) {
+                                Some(record) => {
+                                    in_flight.push(tokio::spawn(execute_claimed(
+                                        Arc::clone(&store),
+                                        Arc::clone(&runtime),
+                                        record,
+                                        options.id.clone(),
+                                        redis.clone(),
+                                    )));
+                                }
+                                None => {
+                                    // Record gone (retention): settle
+                                    // so the entry does not loop.
+                                    let settle_queue = Arc::clone(queue);
+                                    let worker_id = options.id.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        settle_queue.lock().unwrap().complete(&job_id, &worker_id)
+                                    })
+                                    .await;
+                                }
+                            }
+                        }
+                        Ok(Ok(None)) => break,
+                        Ok(Err(error)) => {
+                            eprintln!("worker {}: redis claim failed: {error}", options.id);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            } else {
+                for record in store.queued_oldest_first() {
+                    if in_flight.len() >= options.concurrency.max(1) {
+                        break;
+                    }
+                    let won = claim::claim_or_steal_stale(
+                        &options.data_dir,
+                        &record.id,
+                        &options.id,
+                        claim::DEFAULT_CLAIM_LEASE,
+                    );
+                    if won {
+                        claimed_any = true;
+                        in_flight.push(tokio::spawn(execute_claimed(
+                            Arc::clone(&store),
+                            Arc::clone(&runtime),
+                            record,
+                            options.id.clone(),
+                            None,
+                        )));
+                    }
                 }
             }
         }
@@ -346,20 +439,26 @@ pub struct PoolOptions {
     pub scale_down_ticks: u32,
     /// Concurrency passed to each worker child.
     pub concurrency: usize,
+    /// Redis queue URL (Phase 30): depth from Redis, children
+    /// claim via Redis. `None` keeps file-based depth/claims.
+    pub redis_url: Option<String>,
 }
 
 fn spawn_worker_child(options: &PoolOptions, index: u64) -> Result<tokio::process::Child> {
     let exe = std::env::current_exe().context("could not resolve current executable")?;
-    let child = tokio::process::Command::new(exe)
+    let mut command = tokio::process::Command::new(exe);
+    command
         .arg("worker")
         .arg("--data-dir")
         .arg(&options.data_dir)
         .arg("--id")
         .arg(format!("pool-{}-{index}", std::process::id()))
         .arg("--concurrency")
-        .arg(options.concurrency.max(1).to_string())
-        .spawn()
-        .context("could not spawn worker child")?;
+        .arg(options.concurrency.max(1).to_string());
+    if let Some(url) = &options.redis_url {
+        command.arg("--redis-url").arg(url);
+    }
+    let child = command.spawn().context("could not spawn worker child")?;
     Ok(child)
 }
 
@@ -401,6 +500,8 @@ pub async fn run_pool(options: PoolOptions) -> Result<()> {
         scaler.max,
         scaler.jobs_per_worker
     );
+    // Redis depth connection (Phase 30), reconnected on failure.
+    let mut redis_depth: Option<RedisQueue> = None;
     loop {
         // Reap exited children.
         let mut alive = Vec::new();
@@ -414,7 +515,22 @@ pub async fn run_pool(options: PoolOptions) -> Result<()> {
         if stopping.load(Ordering::Relaxed) {
             break;
         }
-        let queued = queued_depth(&options.data_dir);
+        let queued = match &options.redis_url {
+            Some(url) => {
+                if redis_depth.is_none() {
+                    redis_depth = RedisQueue::connect(url).ok();
+                }
+                match redis_depth.as_mut().map(|queue| queue.depth()) {
+                    Some(Ok(depth)) => depth,
+                    _ => {
+                        redis_depth = None;
+                        eprintln!("worker-pool: redis depth unavailable, holding scale");
+                        children.len() * scaler.jobs_per_worker
+                    }
+                }
+            }
+            None => queued_depth(&options.data_dir),
+        };
         let target = scaler.tick(children.len(), queued);
         while children.len() < target {
             next_index += 1;
