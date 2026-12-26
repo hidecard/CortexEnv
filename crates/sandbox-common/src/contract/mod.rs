@@ -2,7 +2,9 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 
-use crate::{ExecutionRequest, ExecutionResult, Language, NetworkPolicy, ResourceLimits};
+use crate::{
+    ExecutionProfile, ExecutionRequest, ExecutionResult, Language, NetworkPolicy, ResourceLimits,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -214,6 +216,11 @@ pub struct ExecutionRequestV1 {
     /// Local or future remote target.
     #[serde(default)]
     pub target: ExecutionTarget,
+    /// Execution profile preset (Phase 29): `standard`, `ml_cpu`,
+    /// or `ml_gpu`. Additive field; older v1 payloads default to
+    /// `standard`.
+    #[serde(default)]
+    pub profile: ExecutionProfile,
 }
 
 impl From<ExecutionRequest> for ExecutionRequestV1 {
@@ -231,6 +238,7 @@ impl From<ExecutionRequest> for ExecutionRequestV1 {
             network: request.network,
             artifacts: Vec::new(),
             target: ExecutionTarget::Local,
+            profile: request.profile,
         }
     }
 }
@@ -272,6 +280,7 @@ mod tests {
             network: NetworkPolicy::default(),
             artifacts: Vec::new(),
             target: ExecutionTarget::Local,
+            profile: ExecutionProfile::Standard,
         };
         let json = serde_json::to_string(&request).unwrap();
         let decoded: ExecutionRequestV1 = serde_json::from_str(&json).unwrap();
@@ -288,6 +297,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: ExecutionProfile::Standard,
         };
         let versioned = ExecutionRequestV1::from(legacy);
         assert_eq!(versioned.schema_version, EXECUTION_CONTRACT_V1);
@@ -304,6 +314,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         });
         request.schema_version = "v2".into();
         assert!(request.validate().is_err());
@@ -341,6 +352,7 @@ mod tests {
             limits: ResourceLimits::default(),
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         }))
         .unwrap();
         for iteration in 0..256 {

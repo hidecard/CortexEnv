@@ -18,6 +18,7 @@ impl ExecutionRequestV1 {
             limits: self.resources,
             network: self.network,
             artifacts: self.artifacts,
+            profile: self.profile,
         };
         request.validate()?;
         Ok(request)
@@ -58,6 +59,7 @@ impl ExecutionRequestV1 {
             limits: self.resources.clone(),
             network: self.network.clone(),
             artifacts: self.artifacts.clone(),
+            profile: self.profile,
         }
     }
 }
@@ -85,6 +87,7 @@ mod tests {
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
             target: ExecutionTarget::Local,
+            profile: crate::ExecutionProfile::Standard,
         }
     }
 
