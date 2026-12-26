@@ -274,6 +274,7 @@ mod tests {
             limits,
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         let engine = create_engine().unwrap();
 
@@ -310,6 +311,7 @@ mod tests {
                 limits: ResourceLimits::default(),
                 network: NetworkPolicy::Deny,
                 artifacts: Vec::new(),
+                profile: Default::default(),
             };
             assert!(
                 matches!(
@@ -366,6 +368,7 @@ mod tests {
             limits,
             network: NetworkPolicy::Deny,
             artifacts: Vec::new(),
+            profile: Default::default(),
         };
         match execute_wasm_supervised(&request, &supervisor, &helper).await {
             Ok(result) => Some(Ok(result)),
