@@ -287,6 +287,24 @@ impl ApiClient {
         limits: &Map<String, Value>,
         artifacts: &[Value],
     ) -> Result<Value, String> {
+        Self::build_execution_request_with_profile(
+            code, runtime, mode, limits, artifacts, "standard",
+        )
+    }
+
+    /// Like [`Self::build_execution_request`] with an execution
+    /// profile preset (Phase 29): `standard`, `ml_cpu`, or `ml_gpu`.
+    pub fn build_execution_request_with_profile(
+        code: &str,
+        runtime: &str,
+        mode: &str,
+        limits: &Map<String, Value>,
+        artifacts: &[Value],
+        profile: &str,
+    ) -> Result<Value, String> {
+        if !matches!(profile, "standard" | "ml_cpu" | "ml_gpu") {
+            return Err(format!("unsupported profile: {profile}"));
+        }
         if artifacts.len() > 16 {
             return Err("at most 16 artifacts may be requested".into());
         }
@@ -338,6 +356,7 @@ impl ApiClient {
             "network": "deny",
             "artifacts": artifacts,
             "target": "local",
+            "profile": profile,
         }))
     }
 
@@ -610,6 +629,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "code": {"type": "string", "description": "Source code (Python/JavaScript/Shell) or hex-encoded WASM module bytes"},
                     "runtime": {"type": "string", "enum": ["python", "javascript", "wasm", "shell", "typescript", "r", "julia", "c", "cpp", "go", "rust"], "default": "python"},
                     "mode": {"type": "string", "enum": ["analyze", "script"], "default": "analyze"},
+                    "profile": {"type": "string", "enum": ["standard", "ml_cpu", "ml_gpu"], "default": "standard", "description": "Execution profile preset; ml_gpu requires a GPU device on the host and fails closed without one"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "default": 60000},
                     "cpu_quota_millis": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 1000},
                     "memory_bytes": {"type": "integer", "minimum": 65536, "maximum": 8589934592i64, "default": 268435456},
@@ -629,6 +649,7 @@ pub fn tool_definitions() -> Vec<ToolDefinition> {
                     "code": {"type": "string"},
                     "runtime": {"type": "string", "enum": ["python", "javascript", "wasm", "shell", "typescript", "r", "julia", "c", "cpp", "go", "rust"], "default": "python"},
                     "mode": {"type": "string", "enum": ["analyze", "script"], "default": "analyze"},
+                    "profile": {"type": "string", "enum": ["standard", "ml_cpu", "ml_gpu"], "default": "standard", "description": "Execution profile preset; ml_gpu requires a GPU device on the host and fails closed without one"},
                     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000, "default": 60000},
                     "cpu_quota_millis": {"type": "integer", "minimum": 100, "maximum": 64000, "default": 1000},
                     "memory_bytes": {"type": "integer", "minimum": 65536, "maximum": 8589934592i64, "default": 268435456},
@@ -788,6 +809,21 @@ fn runtime_arg(args: &Map<String, Value>) -> Result<&str, String> {
     }
 }
 
+fn profile_arg(args: &Map<String, Value>) -> Result<&str, String> {
+    match args.get("profile") {
+        None | Some(Value::Null) => Ok("standard"),
+        Some(value) => {
+            let profile = value
+                .as_str()
+                .ok_or_else(|| "argument profile must be a string".to_string())?;
+            match profile {
+                "standard" | "ml_cpu" | "ml_gpu" => Ok(profile),
+                _ => Err(format!("unsupported profile: {profile}")),
+            }
+        }
+    }
+}
+
 fn mode_arg(args: &Map<String, Value>) -> Result<&str, String> {
     match args.get("mode") {
         None | Some(Value::Null) => Ok("analyze"),
@@ -909,14 +945,15 @@ impl McpServer {
                     let code = arg_string(&args, "code").map_err(invalid)?;
                     let runtime = runtime_arg(&args).map_err(invalid)?;
                     let mode = mode_arg(&args).map_err(invalid)?;
+                    let profile = profile_arg(&args).map_err(invalid)?;
                     let limits = limits_map(&args).map_err(invalid)?;
                     let artifacts: Vec<Value> = args
                         .get("artifacts")
                         .and_then(|v| v.as_array())
                         .cloned()
                         .unwrap_or_default();
-                    let request = ApiClient::build_execution_request(
-                        code, runtime, mode, &limits, &artifacts,
+                    let request = ApiClient::build_execution_request_with_profile(
+                        code, runtime, mode, &limits, &artifacts, profile,
                     )
                     .map_err(invalid)?;
                     if name == "cortexenv_execute_async" {
