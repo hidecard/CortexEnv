@@ -22,6 +22,8 @@ pub mod projects;
 pub mod quota;
 /// Secret redaction for server logs, audit details, and errors (Phase 6).
 pub mod redact;
+/// Redis distributed queue (Phase 30, TODO 389).
+pub mod redis_queue;
 /// Multi-node worker claim protocol (Phase 29).
 pub mod worker;
 
@@ -72,6 +74,7 @@ use tower_governor::{
     governor::GovernorConfigBuilder, key_extractor::GlobalKeyExtractor, GovernorLayer,
 };
 use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
     limit::RequestBodyLimitLayer,
     request_id::{MakeRequestUuid, PropagateRequestIdLayer, SetRequestIdLayer},
 };
@@ -179,6 +182,11 @@ pub struct AppState {
     /// Async queue capacity, for backpressure in external-worker
     /// mode (queued jobs counted in the store).
     queue_capacity: usize,
+    /// Redis distributed queue (Phase 30, `CORTEXENV_REDIS_URL`).
+    /// When set, external-worker mode is implied and submitted job
+    /// ids are pushed to Redis for workers to claim; `None` keeps
+    /// the Phase 29 claim-file coordination.
+    pub redis_queue: Option<Arc<std::sync::Mutex<crate::redis_queue::RedisQueue>>>,
 }
 
 impl AppState {
@@ -1107,6 +1115,15 @@ fn router_with_options(
                 None
             }
         };
+    // Redis distributed queue (Phase 30): CORTEXENV_REDIS_URL
+    // implies external-worker mode; a configured-but-unreachable
+    // Redis fails closed at startup instead of silently falling
+    // back to claim files.
+    let redis_queue = crate::redis_queue::redis_url_from_env().map(|url| {
+        let queue = crate::redis_queue::RedisQueue::connect(&url)
+            .unwrap_or_else(|error| panic!("CORTEXENV_REDIS_URL is set but unusable: {error}"));
+        Arc::new(std::sync::Mutex::new(queue))
+    });
     let state = AppState {
         runtime,
         jobs: Arc::clone(&jobs),
@@ -1155,11 +1172,13 @@ fn router_with_options(
         seen_principals: Arc::new(dashmap::DashSet::new()),
         region: Arc::new(configured_region()),
         external_workers: Arc::new(std::sync::atomic::AtomicBool::new(
-            std::env::var("CORTEXENV_EXTERNAL_WORKERS")
-                .map(|value| value.eq_ignore_ascii_case("true"))
-                .unwrap_or(false),
+            redis_queue.is_some()
+                || std::env::var("CORTEXENV_EXTERNAL_WORKERS")
+                    .map(|value| value.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
         )),
         queue_capacity: queue_capacity.clamp(1, 10_000),
+        redis_queue,
     };
     let state = Arc::new(state);
     audit.append(
@@ -1186,8 +1205,13 @@ fn router_with_options(
         spawn_retention_sweeper(Arc::clone(&state));
         // External workers poll the store themselves; re-enqueueing
         // into this process would double-dispatch (claims would
-        // still prevent double execution, but pointlessly).
-        if !state.external_workers.load(Ordering::Relaxed) {
+        // still prevent double execution, but pointlessly). With
+        // Redis (Phase 30), queued jobs are (re-)pushed so a Redis
+        // flush/restart does not strand them; duplicate entries are
+        // settled by the claim lease + record-state check.
+        if state.redis_queue.is_some() {
+            requeue_queued_jobs_to_redis(&state);
+        } else if !state.external_workers.load(Ordering::Relaxed) {
             requeue_queued_jobs(&state);
         }
     }
@@ -1265,6 +1289,30 @@ fn router_from_state(state: Arc<AppState>) -> (Router, Arc<AppState>) {
             (*state).clone(),
             authenticate,
         ))
+        // Desktop (Tauri, Phase 30) CORS: only the Tauri webview
+        // origins may call the API cross-origin; browsers on other
+        // origins still get no CORS grant. Outermost layer so
+        // preflight OPTIONS bypasses auth and rate limiting.
+        .layer(
+            CorsLayer::new()
+                .allow_origin(AllowOrigin::list([
+                    "tauri://localhost".parse().unwrap(),
+                    "http://tauri.localhost".parse().unwrap(),
+                    "https://tauri.localhost".parse().unwrap(),
+                ]))
+                .allow_methods([
+                    axum::http::Method::GET,
+                    axum::http::Method::POST,
+                    axum::http::Method::PATCH,
+                    axum::http::Method::DELETE,
+                ])
+                .allow_headers([
+                    axum::http::header::AUTHORIZATION,
+                    axum::http::header::CONTENT_TYPE,
+                    HeaderName::from_static("idempotency-key"),
+                    HeaderName::from_static("x-api-key"),
+                ]),
+        )
         .with_state((*state).clone());
     (app, state)
 }
@@ -1279,6 +1327,23 @@ fn requeue_queued_jobs(state: &Arc<AppState>) {
             if state.job_tx.try_send(record.id).is_err() {
                 state.queue_depth.fetch_sub(1, Ordering::Relaxed);
                 tracing::warn!(job_id = %record.id, "queued job could not be re-enqueued after restart");
+            }
+        }
+    }
+}
+
+/// Push jobs left `Queued` by a previous process onto the Redis
+/// queue (Phase 30 startup recovery).
+fn requeue_queued_jobs_to_redis(state: &Arc<AppState>) {
+    let Some(queue) = &state.redis_queue else {
+        return;
+    };
+    let (queued, _) = state.jobs.list(None, 100_000, None);
+    let mut queue = queue.lock().unwrap();
+    for record in queued {
+        if record.state == JobState::Queued {
+            if let Err(error) = queue.enqueue(&record.id) {
+                tracing::warn!(job_id = %record.id, %error, "queued job could not be pushed to redis after restart");
             }
         }
     }
@@ -2717,12 +2782,26 @@ async fn execute_async(
         None => state.check_daily_quota(principal.as_ref())?,
     };
     // External-worker backpressure (Phase 29): reject before
-    // inserting when the store already holds a full queue.
-    if state.external_workers.load(Ordering::Relaxed)
-        && state.jobs.queued_count() >= state.queue_capacity
-    {
-        state.metrics.record_queue_rejected();
-        return Err((StatusCode::SERVICE_UNAVAILABLE, "job queue is full".into()));
+    // inserting when the store already holds a full queue. With
+    // Redis (Phase 30) the list depth is the queue depth; an
+    // unreachable Redis fails closed with 503.
+    if state.external_workers.load(Ordering::Relaxed) {
+        let depth = match &state.redis_queue {
+            Some(queue) => match queue.lock().unwrap().depth() {
+                Ok(depth) => depth,
+                Err(error) => {
+                    return Err((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        format!("job queue unavailable: {error}"),
+                    ));
+                }
+            },
+            None => state.jobs.queued_count(),
+        };
+        if depth >= state.queue_capacity {
+            state.metrics.record_queue_rejected();
+            return Err((StatusCode::SERVICE_UNAVAILABLE, "job queue is full".into()));
+        }
     }
     let principal_permit = acquire_principal_execution_slot(&state, principal.as_ref())?;
     let id = request.id;
@@ -2755,8 +2834,25 @@ async fn execute_async(
     }
     // External-worker mode (Phase 29): workers poll the store, so
     // there is no channel send; backpressure counts queued jobs in
-    // the store against the same capacity.
+    // the store against the same capacity. With Redis (Phase 30)
+    // the job id is pushed for workers to claim; an enqueue failure
+    // fails the job closed instead of stranding it queued forever.
     if state.external_workers.load(Ordering::Relaxed) {
+        if let Some(queue) = &state.redis_queue {
+            if let Err(error) = queue.lock().unwrap().enqueue(&id) {
+                let _ = state.jobs.transition(
+                    &id,
+                    JobState::Failed,
+                    None,
+                    Some(format!("job queue unavailable: {error}")),
+                );
+                state.held_permits.remove(&id);
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    format!("job queue unavailable: {error}"),
+                ));
+            }
+        }
         state.record_audit(
             &audit_actor(principal.as_ref()),
             principal.as_ref().and_then(|p| p.org.as_deref()),
@@ -3495,6 +3591,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cors_grants_tauri_origins_only() {
+        // Phase 30 desktop: Tauri webview origins get a CORS grant
+        // (incl. preflight without auth); other origins get none.
+        let app = router(Arc::new(Runtime::default()));
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/v1/execute")
+                    .header("origin", "tauri://localhost")
+                    .header("access-control-request-method", "POST")
+                    .header("access-control-request-headers", "x-api-key, content-type")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::OK);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .unwrap(),
+            "tauri://localhost"
+        );
+        let foreign = app
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .header("origin", "https://evil.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !foreign
+                .headers()
+                .contains_key("access-control-allow-origin"),
+            "non-Tauri origins must not receive a CORS grant"
+        );
+    }
+
+    #[tokio::test]
     async fn global_rate_limiter_allows_ten_requests_per_second() {
         // Phase 17 regression test. The global governor is burst 20,
         // sustained 10 req/s. The old config `.per_second(10)` was
@@ -3863,6 +4004,7 @@ mod tests {
             region: Arc::new("local".into()),
             external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             queue_capacity: 128,
+            redis_queue: None,
         };
         let _permit = acquire_execution_slot(&state).unwrap();
         let error = acquire_execution_slot(&state).unwrap_err();
@@ -3913,6 +4055,7 @@ mod tests {
             region: Arc::new("local".into()),
             external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             queue_capacity: 128,
+            redis_queue: None,
         };
         let first = execute(
             State(state.clone()),
@@ -5030,6 +5173,7 @@ mod tests {
             region: Arc::new("local".into()),
             external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             queue_capacity: 128,
+            redis_queue: None,
         }
     }
 
@@ -6114,6 +6258,7 @@ mod tests {
             region: Arc::new("local".into()),
             external_workers: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             queue_capacity: 128,
+            redis_queue: None,
         };
         let result = execute_async(
             State(state),
