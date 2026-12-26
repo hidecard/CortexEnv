@@ -74,9 +74,11 @@ directory, and `create_new` must be atomic on that filesystem
 (true for local disk and NFSv4 with `O_EXCL` support; verify your
 file storage). The shipped Kubernetes PVC is ReadWriteOnce —
 multi-attach only on a single node. True multi-node needs a
-ReadWriteMany volume. This is shared-volume coordination, not a
-distributed database: Redis/distributed queue (TODO 389) remains
-open for deployments that outgrow a shared volume.
+ReadWriteMany volume for records/artifacts. Since Phase 30 the
+queue/claim coordination itself can move to Redis
+(`CORTEXENV_REDIS_URL`, `--redis-url`; see docs/redis-queue.md),
+which removes the atomic-`create_new` filesystem requirement;
+records and artifacts still live in the shared data directory.
 
 ## Verified
 
