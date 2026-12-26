@@ -164,6 +164,69 @@ impl ResourceLimits {
     }
 }
 
+/// Execution profile preset (Phase 29, TODO 413 GPU/ML profiles).
+///
+/// A profile only fills in resource defaults the caller left at the
+/// standard defaults — explicitly set limits always win. `MlGpu`
+/// additionally requires a GPU device on the host and fails closed
+/// when none is detected (see `docs/gpu-ml-profiles.md`); it never
+/// silently falls back to CPU.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionProfile {
+    /// Standard limits (5 s / 128 MiB defaults).
+    #[default]
+    Standard,
+    /// CPU machine-learning work: longer timeout, more memory/CPU.
+    MlCpu,
+    /// GPU machine-learning work: ML limits plus a required GPU device.
+    MlGpu,
+}
+
+impl ExecutionProfile {
+    /// Whether this profile requires a GPU device on the host.
+    pub fn requires_gpu(&self) -> bool {
+        matches!(self, Self::MlGpu)
+    }
+
+    /// Fill in profile resource defaults for fields still at the
+    /// standard default. Explicitly set limits are never overridden.
+    pub fn apply_defaults(&self, limits: &mut ResourceLimits) {
+        let standard = ResourceLimits::default();
+        let (timeout_ms, memory_bytes, cpu_quota_millis, process_count, file_descriptors) =
+            match self {
+                Self::Standard => return,
+                Self::MlCpu => (120_000, 2 * 1024 * 1024 * 1024, 4_000, 128, 256),
+                Self::MlGpu => (300_000, 4 * 1024 * 1024 * 1024, 4_000, 128, 256),
+            };
+        if limits.timeout_ms == standard.timeout_ms {
+            limits.timeout_ms = timeout_ms;
+        }
+        if limits.memory_bytes == standard.memory_bytes {
+            limits.memory_bytes = memory_bytes;
+        }
+        if limits.cpu_quota_millis == standard.cpu_quota_millis {
+            limits.cpu_quota_millis = cpu_quota_millis;
+        }
+        if limits.process_count == standard.process_count {
+            limits.process_count = process_count;
+        }
+        if limits.file_descriptors == standard.file_descriptors {
+            limits.file_descriptors = file_descriptors;
+        }
+    }
+}
+
+impl fmt::Display for ExecutionProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Standard => "standard",
+            Self::MlCpu => "ml_cpu",
+            Self::MlGpu => "ml_gpu",
+        })
+    }
+}
+
 /// A validated unit of untrusted work.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionRequest {
@@ -183,6 +246,10 @@ pub struct ExecutionRequest {
     /// Output artifacts to collect from the execution workspace.
     #[serde(default)]
     pub artifacts: Vec<crate::contract::ArtifactRequest>,
+    /// Execution profile preset (Phase 29). Defaults to `standard`;
+    /// older payloads without the field keep working.
+    #[serde(default)]
+    pub profile: ExecutionProfile,
 }
 impl ExecutionRequest {
     /// Validate request shape and limits.
@@ -344,5 +411,42 @@ mod tests {
             limits.cpu_quota_millis = cpu_quota_millis;
             assert!(limits.validate().is_err());
         }
+    }
+
+    #[test]
+    fn ml_profiles_fill_only_standard_defaults() {
+        let mut limits = ResourceLimits::default();
+        ExecutionProfile::MlCpu.apply_defaults(&mut limits);
+        assert_eq!(limits.timeout_ms, 120_000);
+        assert_eq!(limits.memory_bytes, 2 * 1024 * 1024 * 1024);
+        assert_eq!(limits.cpu_quota_millis, 4_000);
+        assert!(limits.validate().is_ok());
+
+        // Explicit limits always win over the profile.
+        let mut explicit = ResourceLimits {
+            timeout_ms: 9_000,
+            memory_bytes: 256 * 1024 * 1024,
+            ..ResourceLimits::default()
+        };
+        ExecutionProfile::MlGpu.apply_defaults(&mut explicit);
+        assert_eq!(explicit.timeout_ms, 9_000);
+        assert_eq!(explicit.memory_bytes, 256 * 1024 * 1024);
+        assert!(ExecutionProfile::MlGpu.requires_gpu());
+        assert!(!ExecutionProfile::MlCpu.requires_gpu());
+
+        let mut standard = ResourceLimits::default();
+        ExecutionProfile::Standard.apply_defaults(&mut standard);
+        assert_eq!(standard, ResourceLimits::default());
+    }
+
+    #[test]
+    fn request_without_profile_field_defaults_to_standard() {
+        let request: ExecutionRequest =
+            serde_json::from_str(r#"{"language":"python","code":"print(1)"}"#).unwrap();
+        assert_eq!(request.profile, ExecutionProfile::Standard);
+        let ml: ExecutionRequest =
+            serde_json::from_str(r#"{"language":"python","code":"print(1)","profile":"ml_gpu"}"#)
+                .unwrap();
+        assert_eq!(ml.profile, ExecutionProfile::MlGpu);
     }
 }
