@@ -1,7 +1,7 @@
 {
-  "packages_in_lockfile": 527,
-  "distinct_crates": 491,
-  "advisories_checked": 237,
+  "packages_in_lockfile": 603,
+  "distinct_crates": 560,
+  "advisories_checked": 241,
   "vulnerable_findings": [
     {
       "id": "RUSTSEC-2025-0056",

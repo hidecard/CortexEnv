@@ -1,5 +1,7 @@
 # CortexEnv security evidence matrix
 
+> Phase 31: start from `docs/beta-evidence-index.md` (claim → evidence map, current state) and `docs/beta-gate-checklist.md` (owner actions). This matrix is the per-control detail; some rows predate later phases.
+
 This matrix separates implemented mechanisms from evidence that requires a real child supervisor and a disposable Linux environment. A unit test that writes a simulated cgroup file is not evidence of a kernel-enforced hostile-code boundary.
 
 | Control | Current implementation | Evidence status | Release impact |
