@@ -10,6 +10,14 @@ Companion docs: `docs/beta-evidence-index.md` (claim → evidence map
 for a reviewer), `docs/pilot/release-gate.md` (the gate itself),
 `docs/release-pack.md` (release notes + signing steps).
 
+Phase 32 prep pack (everything doable without owner/external input;
+none of it is evidence): `docs/staging-runbook.md` +
+`scripts/staging-bringup.sh` (item 1), `docs/monitoring-drill.md` +
+`scripts/monitoring-drill.sh` (item 4), `docs/signing-setup.md`
+(item 5), `docs/oidc-design.md` (item 6), `docs/pilot/invite-pack.md`
+(items 7–8), `docs/reviewer-outreach.md` (item 9). Validate with
+`scripts/validate-beta-pack.py`.
+
 How to use: do the items in order, capture the evidence named, record
 it where named, then tick the TODO item in `TODO.md` with the evidence
 link/date. Do not tick an item on intention — only on evidence.
