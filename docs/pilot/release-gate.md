@@ -1,5 +1,7 @@
 # External-beta security release gate (Phase 10)
 
+> Phase 31: owner actions to clear this gate are in `docs/beta-gate-checklist.md`; claim → evidence map in `docs/beta-evidence-index.md`.
+
 **Status: NOT PASSED — external beta is blocked.** This gate is the
 check that must pass before CortexEnv may be offered to users outside
 the trusted pilot (strangers, public signup, hostile-code claims).
