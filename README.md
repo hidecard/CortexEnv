@@ -451,6 +451,8 @@ The child-supervisor gate is done: the real Linux supervisor creates the require
 
 The [Linux isolation boundary](docs/linux-isolation.md) documents the implemented cgroup v2 foundation, child-hardening gate, Python process supervision, required supervisor sequence, and explicit reasons the current runtimes must not receive hostile workloads. The [security testing checklist](docs/security-testing.md) distinguishes safe automated tests from checks that must run only inside a disposable VM.
 
+Code-doable TODO work is exhausted (276 done / 11 open, all external/owner-gated). The [beta-gate owner checklist](docs/beta-gate-checklist.md) lists exactly what the owner/external parties must do, in order; the [beta evidence index](docs/beta-evidence-index.md) maps each gate claim to existing and missing evidence for a reviewer; the [release pack](docs/release-pack.md) holds draft v0.2.0 release notes, a paste-ready GitHub Release body, and signing steps (draft only — no tag or release published; see [`CHANGELOG.md`](CHANGELOG.md)). External beta is NOT passed.
+
 ## License
 
 MIT. See [`LICENSE`](LICENSE).
