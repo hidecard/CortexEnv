@@ -8,7 +8,10 @@ owner actions live in `docs/beta-gate-checklist.md`.
 
 State at writing: main `f6910ff` (Phase 30), cargo 379 passed /
 0 failed / 1 ignored, pilot gate 7/7, TODO 276 done / 11 open
-(all 11 external/owner-gated).
+(all 11 external/owner-gated). Phase 33 (2027-01-02) re-verified
+locally and refreshed the dependency audit (Wasmtime 51.0.2;
+7 unmaintained findings remain) — see `CHANGELOG.md`. That does not
+change any missing-evidence row below.
 
 ## Claims with evidence
 

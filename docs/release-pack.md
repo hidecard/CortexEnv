@@ -36,7 +36,12 @@ yet.
 
 Verification at draft time: cargo 379 passed / 0 failed / 1 ignored;
 pilot gate 7/7; CI run 156 (`f6910ff`) Ubuntu + Windows + Docker +
-Trivy (0 vulnerabilities) green.
+Trivy (0 vulnerabilities) green. Phase 33 re-verification
+(2027-01-02): full local sweep re-run; dependency audit refreshed
+against the 2027-01-01 RustSec DB — Wasmtime bumped 51.0.1 → 51.0.2
+and zbus/zvariant patch-bumped for new advisories, leaving the same
+7 unmaintained transitive findings; SBOM/audit regenerated. See
+`CHANGELOG.md`.
 
 ## GitHub Release body draft (paste-ready)
 

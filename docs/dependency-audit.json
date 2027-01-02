@@ -1,7 +1,7 @@
 {
   "packages_in_lockfile": 603,
   "distinct_crates": 560,
-  "advisories_checked": 241,
+  "advisories_checked": 248,
   "vulnerable_findings": [
     {
       "id": "RUSTSEC-2025-0056",
@@ -46,7 +46,7 @@
     {
       "id": "RUSTSEC-2026-0370",
       "package": "zvariant",
-      "version": "5.15.1",
+      "version": "5.15.3",
       "title": "`zvariant` is unmaintained",
       "cvss": null,
       "patched": []

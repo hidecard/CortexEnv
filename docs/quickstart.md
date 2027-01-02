@@ -2,11 +2,11 @@
 
 This guide walks through a safe local development flow for CortexEnv v0.1. It is intentionally explicit about the difference between **trusted development mode** and the incomplete production isolation boundary.
 
-> **Security warning:** The current WASM, JavaScript, and Python adapters are not a complete hostile-code sandbox. Use `trusted` mode only with code and data you trust. Do not expose the service to arbitrary public submissions. `restricted`, `production`, and `hostile-code` modes fail closed until the dedicated Linux child supervisor is complete.
+> **Security warning:** CortexEnv is not yet a certified hostile-code sandbox — external beta is NOT passed (see `docs/beta-gate-checklist.md`). Use `trusted` mode only with code and data you trust. Do not expose the service to arbitrary public submissions. On Linux, `restricted`/`production` modes run all eleven runtimes behind the dedicated child supervisor (`CORTEXENV_ENABLE_LINUX_SANDBOX=true`) and fail closed when it is unavailable; `hostile-code` mode fails closed at startup.
 
 ## 1. Get the source and check prerequisites
 
-Linux is the recommended development environment. Rust stable and Cargo are required. Python 3 is required only when executing Python requests. Bubblewrap and a host/container that permits unprivileged user namespaces are required only for the optional Python namespace mode. Docker is optional for the container flow.
+Linux is the recommended development environment. Rust stable and Cargo are required — **rustc 1.97 or newer** (Wasmtime 51 requires it; older toolchains fail with `requires rustc 1.97.0`). Python 3 is required only when executing Python requests. Bubblewrap and a host/container that permits unprivileged user namespaces are required only for the optional Python namespace mode. Docker is optional for the container flow.
 
 ```bash
 git clone https://github.com/hidecard/CortexEnv.git
