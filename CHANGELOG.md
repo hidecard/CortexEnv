@@ -6,7 +6,7 @@ current version in tree is `0.1.0`; `0.2.0` below is a draft for the
 first tagged release (see `docs/release-pack.md`). External beta is
 NOT passed; see `docs/beta-gate-checklist.md`.
 
-## Unreleased — draft 0.2.0 (Phases 24–30, 2026-12-17 → 2026-12-26)
+## Unreleased — draft 0.2.0 (Phases 24–33, 2026-12-17 → 2027-01-02)
 
 ### Added
 - TypeScript runtime: `deno_ast` transpile (type-stripping only, no
@@ -45,7 +45,27 @@ NOT passed; see `docs/beta-gate-checklist.md`.
 - Tauri desktop shell under `desktop/` (native build unverified,
   unsigned) (Phase 30).
 
+### Added (beta-gate preparation, Phases 31–32 — preparation, not evidence)
+- Beta-gate owner checklist, evidence index, draft v0.2.0 release
+  pack (Phase 31); staging runbook + bring-up script, monitoring
+  drill, signing setup, OIDC design, pilot invite pack, reviewer
+  outreach (Phase 32). External beta is still NOT passed.
+
 ### Fixed
+- Dependency audit refresh (Phase 33, RustSec DB 2027-01-01):
+  Wasmtime 51.0.1 → 51.0.2 (RUSTSEC-2026-0691/0692/0693), zbus
+  5.19.0 → 5.19.3 and zvariant 5.15.1 → 5.15.3 (RUSTSEC-2026-0724/
+  0740/0752/0741). Remaining findings: the same 7 unmaintained
+  transitive crates, no patched versions. SBOM + audit report
+  regenerated (`docs/sbom.json`, `docs/dependency-audit.json`).
+- Stale docs (Phase 33): image-scan evidence no longer listed as an
+  open blocker (landed 2026-12-11, CI run 75); quickstart security
+  modes + rustc ≥ 1.97 requirement; README runtime count.
+- `scripts/validate-k8s.sh` now fails clearly (exit 2) when `helm`
+  is missing instead of a bare `command not found`.
+- `scripts/pilot-gate.sh` checks rustc ≥ 1.97 up front with a clear
+  message. Descendant-kill timeout test rewritten as a heartbeat
+  test (fixed-sleep race flaked under parallel load, Phase 33).
 - Windows R/Julia test assertions tolerate trailing space in real
   interpreter output; runtime stays byte-faithful (Phase 25 fix).
 - Supervisor descendant-kill timing flake: poll-to-deadline instead
