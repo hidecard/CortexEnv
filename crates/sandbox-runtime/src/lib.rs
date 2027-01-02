@@ -185,7 +185,7 @@ const RUNTIME_PROFILES: [RuntimeProfile; 11] = [
     RuntimeProfile {
         language: Language::Wasm,
         runtime: "wasmtime",
-        pinned_version: "wasmtime 51.0.1",
+        pinned_version: "wasmtime 51.0.2",
         input: RuntimeInput::WasmHex,
         // Out-of-process `cortexenv-wasm-helper` behind the supervisor
         // when the Linux sandbox is enabled; in-process Wasmtime in

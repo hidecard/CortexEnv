@@ -1155,24 +1155,37 @@ mod tests {
             .expect("Python interpreter is available on PATH");
         let python_literal = serde_json::to_string(python_path.to_str().unwrap()).unwrap();
         let marker_literal = serde_json::to_string(marker.to_str().unwrap()).unwrap();
+        // Heartbeat descendant: appends to the marker every 100 ms
+        // forever. A fixed sleep-then-write descendant raced the
+        // 500 ms timeout under parallel load (the leader had not
+        // even printed "spawned" yet — Phase 33 flake), so instead
+        // give the leader a generous deadline and prove the
+        // heartbeat *stops* after the timeout kill.
         let descendant_code = format!(
-            "import time,pathlib; time.sleep(1); pathlib.Path({marker_literal}).write_text('survived')"
+            "import time; f=open({marker_literal},'a'); [ (f.write('.'), f.flush(), time.sleep(0.1)) for _ in iter(int,1) ]"
         );
         let descendant_argument = serde_json::to_string(&descendant_code).unwrap();
         let source = format!(
             "import subprocess,time; subprocess.Popen([{python_literal}, '-I', '-S', '-c', {descendant_argument}]); print('spawned', flush=True); time.sleep(30)"
         );
         let mut request = request(&source);
-        request.limits.timeout_ms = 500;
+        request.limits.timeout_ms = 3_000;
 
         let result = execute(&request).await.unwrap();
         assert!(result.timed_out, "child result: {result:?}");
         assert!(result.stdout.contains("spawned"), "{result:?}");
-        tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
-        let descendant_survived = marker.exists();
-        let _ = std::fs::remove_file(&marker);
+        // Settle: let any in-flight heartbeat tick land before sampling.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let heartbeat_len = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
         assert!(
-            !descendant_survived,
+            heartbeat_len > 0,
+            "descendant never heartbeated; test would be vacuous"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        let heartbeat_len_after = std::fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        let _ = std::fs::remove_file(&marker);
+        assert_eq!(
+            heartbeat_len, heartbeat_len_after,
             "a child in the supervised process group outlived its parent"
         );
     }
