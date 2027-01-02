@@ -70,6 +70,15 @@ gate() {  # gate <name> <ok: 0|1> <detail>
 
 # ---------------------------------------------------------------- G0: setup
 mkdir -p "$WORKDIR"
+# Wasmtime 51 requires rustc >= 1.97; fail clearly instead of a wall
+# of per-crate "requires rustc" errors from the build below.
+RUSTC_VER="$(rustc --version 2>/dev/null | awk '{print $2}')"
+RUSTC_MAJOR="${RUSTC_VER%%.*}"; RUSTC_MINOR="$(echo "$RUSTC_VER" | cut -d. -f2)"
+if [ -z "$RUSTC_VER" ] || [ "$RUSTC_MAJOR" -lt 1 ] || { [ "$RUSTC_MAJOR" -eq 1 ] && [ "$RUSTC_MINOR" -lt 97 ]; }; then
+    echo "FATAL: rustc >= 1.97 required (Wasmtime 51); found '${RUSTC_VER:-none}'. Select a newer toolchain, e.g. RUSTUP_TOOLCHAIN=stable ./scripts/pilot-gate.sh" >&2
+    exit 2
+fi
+echo "rustc $RUSTC_VER"
 # Build the whole workspace, not just the server/CLI: the supervised_*
 # tests silently skip when the supervisor/helper binaries cannot be
 # resolved, so the gate must guarantee they exist before any test runs.

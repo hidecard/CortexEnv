@@ -107,6 +107,10 @@ if grep -Eq "api[_-]?key.{0,20}[A-Za-z0-9+/]{32}" deploy/kubernetes/secret.yaml;
 fi
 
 echo "== helm lint =="
+if ! command -v "$HELM" >/dev/null 2>&1; then
+  echo "  FAIL: helm not found (set HELM_BIN or install helm 3.x); manifest checks above passed, helm lint/template NOT run" >&2
+  exit 2
+fi
 "$HELM" lint deploy/helm/cortexenv
 
 echo "== helm template (default values) =="
